@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ivanvanderbyl/gotia"
 )
@@ -26,7 +27,14 @@ const usage = `Usage:
     If the analysis fails, the plan is the full suite and the reason goes to
     standard error. Use --strict to exit with status 1 instead.
 
-Run 'gotia plan -h' for the flags.
+  gotia verify [flags] [packages]
+
+    Checks the analysis against reality: runs each test of the packages on
+    its own under coverage and reports every function the test executed
+    that the analysis says it cannot reach. Exits with status 1 if there is
+    one, because selection could then skip a test it should not.
+
+Run 'gotia plan -h' or 'gotia verify -h' for the flags.
 `
 
 func main() {
@@ -37,6 +45,8 @@ func main() {
 	switch os.Args[1] {
 	case "plan":
 		os.Exit(runPlan(os.Args[2:]))
+	case "verify":
+		os.Exit(runVerify(os.Args[2:]))
 	case "help", "-h", "--help":
 		fmt.Fprint(os.Stdout, usage)
 	default:
@@ -116,6 +126,47 @@ func runPlan(args []string) (status int) {
 	}
 	for _, line := range plan.Lines(*perPackage) {
 		fmt.Println(line)
+	}
+	return 0
+}
+
+func runVerify(args []string) int {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	dir := fs.String("C", ".", "directory inside the checkout; the go command runs there")
+	cacheDir := fs.String("cache-dir", "", "fact cache directory (default: gotia inside GOCACHE)")
+	tags := fs.String("tags", "", "build tags, as for go test -tags")
+	timeout := fs.Duration("timeout", 2*time.Minute, "time limit for each test run")
+	maxTests := fs.Int("max-tests", 0, "test runs per package, sampled evenly; 0 runs every test")
+	jsonOut := fs.String("json", "", "write the report to this file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	opts := gotia.VerifyOptions{Dir: *dir, Patterns: fs.Args(), CacheDir: *cacheDir, Timeout: *timeout, MaxTests: *maxTests, Log: os.Stderr}
+	if *tags != "" {
+		opts.BuildFlags = []string{"-tags=" + *tags}
+	}
+	rep, err := gotia.Verify(opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gotia: verify: %v\n", err)
+		return 2
+	}
+	if *jsonOut != "" {
+		data, err := json.Marshal(rep, json.Deterministic(true), jsontext.WithIndent("  "))
+		if err == nil {
+			err = os.WriteFile(*jsonOut, append(data, '\n'), 0o644)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gotia: verify: %v\n", err)
+			return 2
+		}
+	}
+	for _, v := range rep.Violations {
+		fmt.Printf("%s %s executed %s (%s:%d), which the analysis does not connect to it\n", v.Package, v.Test, v.Decl, v.File, v.Line)
+	}
+	fmt.Fprintf(os.Stderr, "gotia verify: %d packages, %d test runs (%d produced no profile), %d executed functions checked, %d violations\n",
+		rep.Packages, rep.Runs, rep.Skipped, rep.Checked, len(rep.Violations))
+	if len(rep.Violations) > 0 {
+		return 1
 	}
 	return 0
 }

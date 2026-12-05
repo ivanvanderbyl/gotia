@@ -7,6 +7,7 @@ package impact
 import (
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ivanvanderbyl/gotia/internal/facts"
 )
@@ -31,6 +32,10 @@ type Graph struct {
 	// test marks nodes declared in _test.go files, which are only linked
 	// into the test binary of their own package.
 	test []bool
+
+	fwdOnce  sync.Once
+	fwdStart []uint32
+	fwd      []uint32
 }
 
 type edge struct{ from, to uint32 }
@@ -301,6 +306,66 @@ func (r *Reach) Suites() []AffectedSuite {
 		}
 	}
 	slices.SortFunc(out, func(a, b AffectedSuite) int { return strings.Compare(a.Node, b.Node) })
+	return out
+}
+
+// Forward returns the keys of the nodes that the start nodes depend on,
+// within the scope: everything that running the start nodes can run. It
+// follows the edge from a suite to its Test methods unless the suite is in
+// skipSuites. It is the reverse of Dependents and exists so the graph can be
+// checked against what tests are observed to execute.
+func (g *Graph) Forward(start []string, scope *Scope, skipSuites []string) map[string]bool {
+	g.fwdOnce.Do(func() {
+		count := make([]uint32, len(g.keys)+1)
+		for _, d := range g.deps {
+			count[d+1]++
+		}
+		for i := 1; i < len(count); i++ {
+			count[i] += count[i-1]
+		}
+		g.fwd = make([]uint32, len(g.deps))
+		fill := slices.Clone(count[:len(g.keys)])
+		for n := range g.keys {
+			for _, d := range g.deps[g.start[n]:g.start[n+1]] {
+				g.fwd[fill[d]] = uint32(n)
+				fill[d]++
+			}
+		}
+		g.fwdStart = count
+	})
+	skip := map[uint32]bool{}
+	for _, s := range skipSuites {
+		if n, ok := g.ids[s]; ok {
+			skip[n] = true
+		}
+	}
+	seen := make([]bool, len(g.keys))
+	var queue []uint32
+	push := func(n uint32) {
+		if !seen[n] && g.allowed(scope, n) {
+			seen[n] = true
+			queue = append(queue, n)
+		}
+	}
+	for _, s := range start {
+		if n, ok := g.ids[s]; ok {
+			push(n)
+		}
+	}
+	out := map[string]bool{}
+	for len(queue) > 0 {
+		n := queue[0]
+		queue = queue[1:]
+		out[g.keys[n]] = true
+		for _, d := range g.fwd[g.fwdStart[n]:g.fwdStart[n+1]] {
+			push(d)
+		}
+		if !skip[n] {
+			for _, m := range g.suites[n] {
+				push(m)
+			}
+		}
+	}
 	return out
 }
 

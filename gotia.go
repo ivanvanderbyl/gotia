@@ -11,13 +11,16 @@ package gotia
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ivanvanderbyl/gotia/internal/changes"
 	"github.com/ivanvanderbyl/gotia/internal/index"
 	"github.com/ivanvanderbyl/gotia/internal/plan"
+	"github.com/ivanvanderbyl/gotia/internal/verify"
 )
 
 type (
@@ -100,23 +103,70 @@ func BuildPlan(opts Options) (*Plan, error) {
 		return nil, err
 	}
 
-	var cache index.Cache
-	if !opts.NoCache {
-		cacheDir := opts.CacheDir
-		if cacheDir == "" {
-			cmd := exec.Command("go", "env", "GOCACHE")
-			cmd.Dir = dir
-			out, err := cmd.Output()
-			if err != nil {
-				return nil, fmt.Errorf("go env GOCACHE: %w", err)
-			}
-			if gocache := strings.TrimSpace(string(out)); gocache != "" && gocache != "off" {
-				cacheDir = index.DefaultCacheDir(gocache)
-			}
-		}
-		if cacheDir != "" {
-			cache = index.DiskCache{Dir: cacheDir}
-		}
+	cache, err := openCache(dir, opts.CacheDir, opts.NoCache)
+	if err != nil {
+		return nil, err
 	}
 	return plan.Build(plan.Options{Source: src, Dir: dir, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags, Config: cfg, Cache: cache})
+}
+
+func openCache(dir, cacheDir string, disabled bool) (index.Cache, error) {
+	if disabled {
+		return nil, nil
+	}
+	if cacheDir == "" {
+		cmd := exec.Command("go", "env", "GOCACHE")
+		cmd.Dir = dir
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("go env GOCACHE: %w", err)
+		}
+		gocache := strings.TrimSpace(string(out))
+		if gocache == "" || gocache == "off" {
+			return nil, nil
+		}
+		cacheDir = index.DefaultCacheDir(gocache)
+	}
+	return index.DiskCache{Dir: cacheDir}, nil
+}
+
+type (
+	VerifyReport    = verify.Report
+	VerifyViolation = verify.Violation
+)
+
+// VerifyOptions configure Verify.
+type VerifyOptions struct {
+	Dir        string
+	Patterns   []string
+	BuildFlags []string
+	CacheDir   string
+	NoCache    bool
+	// Timeout bounds each test run. Default: two minutes.
+	Timeout time.Duration
+	// MaxTests bounds the test runs per package. 0 means every test.
+	MaxTests int
+	// Log receives one progress line per package.
+	Log io.Writer
+}
+
+// Verify runs the tests of the matched packages one at a time under
+// coverage and reports every function a test executed that the reference
+// graph does not connect to that test. A violation means selection could
+// leave out a test that a change affects.
+func Verify(opts VerifyOptions) (*VerifyReport, error) {
+	dir := opts.Dir
+	if dir == "" {
+		dir = "."
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	cache, err := openCache(dir, opts.CacheDir, opts.NoCache)
+	if err != nil {
+		return nil, err
+	}
+	return verify.Run(verify.Options{Dir: dir, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags, Cache: cache,
+		Timeout: opts.Timeout, MaxTests: opts.MaxTests, Log: opts.Log})
 }
