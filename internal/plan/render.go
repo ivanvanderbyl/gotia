@@ -1,0 +1,165 @@
+//go:build go1.27
+
+package plan
+
+import (
+	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// maxLine keeps each line well inside the command-line limit of xargs.
+const maxLine = 60000
+
+// Lines renders the plan as `go test` argument lists, one per line, for
+// `xargs -r -L1 go test`. No lines means there is nothing to run.
+//
+// With perPackage unset, packages that need a -run filter share one
+// invocation whose filter is the union of theirs. A test then also runs in
+// another package of the group if it has the same name there, which only
+// ever adds tests.
+func (p *Plan) Lines(perPackage bool) []string {
+	if p.Full != nil {
+		return []string{strings.Join(p.Patterns, " ")}
+	}
+	var lines []string
+	var whole []string
+	type filtered struct {
+		pkg     string
+		pattern string
+	}
+	var some []filtered
+	for _, pkg := range p.Packages {
+		if pkg.Whole {
+			whole = append(whole, pkg.Package)
+			continue
+		}
+		names := make([]string, len(pkg.Tests))
+		for i, t := range pkg.Tests {
+			names[i] = t.Name
+		}
+		some = append(some, filtered{pkg.Package, RunPattern(names)})
+	}
+	flush := func(args []string) {
+		if len(args) > 0 {
+			lines = append(lines, strings.Join(args, " "))
+		}
+	}
+	var cur []string
+	size := 0
+	for _, pkg := range whole {
+		if size+len(pkg) > maxLine {
+			flush(cur)
+			cur, size = nil, 0
+		}
+		cur = append(cur, pkg)
+		size += len(pkg) + 1
+	}
+	flush(cur)
+
+	if perPackage {
+		for _, f := range some {
+			lines = append(lines, "-run="+f.pattern+" "+f.pkg)
+		}
+		return lines
+	}
+	var pats, pkgs []string
+	size = 0
+	emit := func() {
+		if len(pkgs) > 0 {
+			slices.Sort(pats)
+			lines = append(lines, "-run="+strings.Join(slices.Compact(pats), "|")+" "+strings.Join(pkgs, " "))
+		}
+		pats, pkgs, size = nil, nil, 0
+	}
+	for _, f := range some {
+		if size+len(f.pattern)+len(f.pkg) > maxLine {
+			emit()
+		}
+		pats = append(pats, f.pattern)
+		pkgs = append(pkgs, f.pkg)
+		size += len(f.pattern) + len(f.pkg) + 2
+	}
+	emit()
+	return lines
+}
+
+// RunPattern builds a -run value that matches exactly the named tests,
+// where a name is "Test" or "Test/Sub". The testing package splits the
+// value on "|" outside brackets into alternatives, and each alternative on
+// "/" into one expression per level of the test name.
+func RunPattern(names []string) string {
+	var top []string
+	subs := map[string][]string{}
+	for _, n := range names {
+		if parent, sub, ok := strings.Cut(n, "/"); ok {
+			subs[parent] = append(subs[parent], regexp.QuoteMeta(sub))
+		} else {
+			top = append(top, regexp.QuoteMeta(n))
+		}
+	}
+	var alts []string
+	if len(top) > 0 {
+		slices.Sort(top)
+		alts = append(alts, "^("+strings.Join(top, "|")+")$")
+	}
+	parents := make([]string, 0, len(subs))
+	for parent := range subs {
+		parents = append(parents, parent)
+	}
+	slices.Sort(parents)
+	for _, parent := range parents {
+		slices.Sort(subs[parent])
+		alts = append(alts, "^"+regexp.QuoteMeta(parent)+"$/^("+strings.Join(subs[parent], "|")+")$")
+	}
+	return strings.Join(alts, "|")
+}
+
+// Summary writes a short account of the plan for a person reading CI logs.
+func (p *Plan) Summary(w io.Writer) {
+	if p.Full != nil {
+		fmt.Fprintf(w, "gotia: full suite: %s\n", p.Full.Reason)
+		return
+	}
+	s := p.Stats
+	if len(p.Packages) == 0 {
+		fmt.Fprintf(w, "gotia: no test can observe this change (%d files, %d test packages, %d ms)\n", len(p.Files), s.TestPackages, s.Millis)
+	} else {
+		fmt.Fprintf(w, "gotia: %d of %d test packages: %d in full, %d tests of %d selected in the rest (%d ms, index %d/%d cached)\n",
+			s.SelectedPackages, s.TestPackages, s.WholePackages, s.SelectedTests, s.TotalTests, s.Millis, s.Index.CacheHits, s.Index.Variants)
+	}
+	reasons := map[string]int{}
+	for _, pkg := range p.Packages {
+		if pkg.Whole {
+			reasons[pkg.Reason]++
+		}
+	}
+	type rc struct {
+		reason string
+		n      int
+	}
+	var top []rc
+	for r, n := range reasons {
+		top = append(top, rc{r, n})
+	}
+	slices.SortFunc(top, func(a, b rc) int {
+		if a.n != b.n {
+			return b.n - a.n
+		}
+		return strings.Compare(a.reason, b.reason)
+	})
+	for i, r := range top {
+		if i == 5 {
+			fmt.Fprintf(w, "gotia:   ... and %d more reasons\n", len(top)-i)
+			break
+		}
+		fmt.Fprintf(w, "gotia:   %d in full: %s\n", r.n, r.reason)
+	}
+	for _, c := range p.Changed {
+		if c.Coverage == "none" {
+			fmt.Fprintf(w, "gotia: no test depends on %s %s.%s (%s:%d)\n", c.Kind, c.Package, c.Name, c.File, c.Line)
+		}
+	}
+}

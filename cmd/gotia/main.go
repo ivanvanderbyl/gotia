@@ -1,301 +1,121 @@
 //go:build go1.27
 
+// Command gotia prints the `go test` arguments that run the tests a change
+// can affect.
 package main
 
 import (
-	"crypto/sha256"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/ivanvanderbyl/gotia"
-	"github.com/ivanvanderbyl/gotia/internal/factcache"
 )
+
+const usage = `Usage:
+  gotia plan [flags] [packages]
+
+    Prints one line of 'go test' arguments per invocation needed to run the
+    tests the change can affect. Prints nothing when no test can observe it.
+
+      gotia plan --base origin/main | xargs -r -L1 go test
+
+    If the analysis fails, the plan is the full suite and the reason goes to
+    standard error. Use --strict to exit with status 1 instead.
+
+Run 'gotia plan -h' for the flags.
+`
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
+		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	var err error
 	switch os.Args[1] {
 	case "plan":
-		err = runPlan(os.Args[2:])
-	case "explain":
-		err = runExplain(os.Args[2:])
-	case "shadow-audit":
-		err = runShadowAudit(os.Args[2:])
-	case "verify-cache":
-		err = runVerifyCache(os.Args[2:])
+		os.Exit(runPlan(os.Args[2:]))
+	case "help", "-h", "--help":
+		fmt.Fprint(os.Stdout, usage)
 	default:
-		usage()
+		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "gotia %s: %v\n", os.Args[1], err)
-		os.Exit(1)
-	}
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, `Usage:
-  gotia plan         [--base SHA] [--head SHA] [--base-dir DIR] [--head-dir DIR] [--coalesce] [--format gotest-lines|json] [--plan-out FILE]
-  gotia explain      [--repo DIR] [--tests T1,T2] [--format text|json] <file:line>
-  gotia shadow-audit --plan FILE --baseline-json FILE [--shadow-json FILE] [--baseline-time FILE] [--analysis-time FILE] [--exec-time FILE] [--out FILE] [--json-out FILE]
-  gotia verify-cache --key NAME [--mode put|get|get-or-init]`)
-}
-
-func runPlan(args []string) error {
+func runPlan(args []string) (status int) {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
-	baseRev := fs.String("base", "HEAD~1", "Base git revision")
-	headRev := fs.String("head", "HEAD", "Head git revision")
-	baseDir := fs.String("base-dir", "", "Path to checked-out base tree (if empty, creates temporary git worktree)")
-	headDir := fs.String("head-dir", ".", "Path to checked-out head tree")
-	coalesce := fs.Bool("coalesce", false, "Emit single-line go test arguments (omits -run if any package needs RUN_PACKAGE)")
-	format := fs.String("format", "gotest-lines", "Stdout format: gotest-lines | json")
-	planOut := fs.String("plan-out", "", "Optional file path to write machine-readable TestPlan JSON")
+	dir := fs.String("C", ".", "directory inside the checkout; the go command runs there")
+	base := fs.String("base", "", "git revision to compare the working tree with")
+	exact := fs.Bool("exact-base", false, "compare with --base itself instead of its merge base with HEAD")
+	baseDir := fs.String("base-dir", "", "compare two directory trees: the base tree")
+	headDir := fs.String("head-dir", "", "compare two directory trees: the head tree")
+	config := fs.String("config", "", "config file (default: .gotia.json at the root of the tree)")
+	cacheDir := fs.String("cache-dir", "", "fact cache directory (default: gotia inside GOCACHE)")
+	noCache := fs.Bool("no-cache", false, "do not read or write the fact cache")
+	tags := fs.String("tags", "", "build tags, as for go test -tags")
+	jsonOut := fs.String("json", "", "also write the plan, with the reason for every selection, to this file")
+	perPackage := fs.Bool("per-package", false, "one go test invocation per package, with exactly its tests")
+	strict := fs.Bool("strict", false, "exit with status 1 when the analysis fails, instead of selecting the full suite")
+	quiet := fs.Bool("q", false, "do not print the summary to standard error")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return 2
 	}
-
-	absHead, err := filepath.Abs(*headDir)
-	if err != nil {
-		return err
+	patterns := fs.Args()
+	if len(patterns) == 0 {
+		patterns = []string{"./..."}
 	}
-
-	effectiveBaseDir := *baseDir
-	if effectiveBaseDir == "" {
-		tmpWT, cleanup, err := createTempWorktree(absHead, *baseRev)
-		if err != nil {
-			return fmt.Errorf("materialize base worktree (%s): %w", *baseRev, err)
-		}
-		defer cleanup()
-		effectiveBaseDir = tmpWT
-	}
-
-	plan, err := gotia.BuildPlan(gotia.PlanOptions{
-		BaseDir: effectiveBaseDir,
-		HeadDir: absHead,
-		BaseRev: *baseRev,
-		HeadRev: *headRev,
-	})
-	if err != nil {
-		return err
-	}
-
-	if *planOut != "" {
-		if err := writeFormattedJSONFile(*planOut, plan); err != nil {
-			return err
+	for _, pat := range patterns {
+		// The patterns are printed as the full-suite plan, so a flag that
+		// ended up among them must not reach go test.
+		if strings.HasPrefix(pat, "-") {
+			fmt.Fprintf(os.Stderr, "gotia: %q is not a package pattern; flags go before the patterns\n", pat)
+			return 2
 		}
 	}
 
-	switch *format {
-	case "json":
-		return writeFormattedJSONStdout(plan)
-	case "gotest-lines":
-		fmt.Print(gotia.RenderGoTestCLI(plan, *coalesce))
-		return nil
-	default:
-		return fmt.Errorf("unknown --format %q", *format)
-	}
-}
-
-func runExplain(args []string) error {
-	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
-	repoDir := fs.String("repo", ".", "Repository root directory")
-	testsCSV := fs.String("tests", "", "Optional comma-separated reaching tests (auto-discovered via VTA if empty)")
-	format := fs.String("format", "text", "Output format: text | json")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return errors.New("expected positional argument <file:line>")
-	}
-
-	relFile, lineStr, ok := splitFileLine(fs.Arg(0))
-	if !ok {
-		return fmt.Errorf("invalid <file:line> target %q", fs.Arg(0))
-	}
-	line, err := strconv.Atoi(lineStr)
-	if err != nil || line <= 0 {
-		return fmt.Errorf("invalid line number in %q", fs.Arg(0))
-	}
-
-	absRepo, err := filepath.Abs(*repoDir)
-	if err != nil {
-		return err
-	}
-
-	var explicitTests []string
-	if strings.TrimSpace(*testsCSV) != "" {
-		explicitTests = strings.Split(*testsCSV, ",")
-	}
-
-	report, err := gotia.ExplainLine(absRepo, relFile, line, explicitTests)
-	if err != nil {
-		return err
-	}
-
-	if *format == "json" {
-		return writeFormattedJSONStdout(report)
-	}
-	fmt.Printf("[%s] %s:%d (%s)\n  Inputs: %v\n  Reaching Tests: %v\n  Finding: %s\n",
-		report.Verdict, report.File, report.Line, report.Function,
-		report.InfluencingInputs, report.ReachingTests, report.Finding)
-	return nil
-}
-
-func runShadowAudit(args []string) error {
-	fs := flag.NewFlagSet("shadow-audit", flag.ContinueOnError)
-	planFile := fs.String("plan", "", "Path to gotia-plan.json")
-	baseJSON := fs.String("baseline-json", "", "Path to baseline go test -json output")
-	shadowJSON := fs.String("shadow-json", "", "Path to shadow go test -json output")
-	baseTime := fs.String("baseline-time", "", "Path to baseline /usr/bin/time -v file")
-	analTime := fs.String("analysis-time", "", "Path to gotia analysis /usr/bin/time -v file")
-	execTime := fs.String("exec-time", "", "Path to shadow go test /usr/bin/time -v file")
-	outPath := fs.String("out", "", "Optional path (e.g. $GITHUB_STEP_SUMMARY) for Markdown report")
-	jsonOut := fs.String("json-out", "", "Optional path for structured ShadowAuditReport JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *planFile == "" || *baseJSON == "" {
-		return errors.New("--plan and --baseline-json are required")
-	}
-
-	planBytes, err := os.ReadFile(*planFile)
-	if err != nil {
-		return err
-	}
-	var plan gotia.TestPlan
-	if err := json.Unmarshal(planBytes, &plan); err != nil {
-		return err
-	}
-
-	bJSON, err := os.ReadFile(*baseJSON)
-	if err != nil {
-		return err
-	}
-	sJSON, _ := os.ReadFile(*shadowJSON)
-	bTimeTxt, _ := os.ReadFile(*baseTime)
-	aTimeTxt, _ := os.ReadFile(*analTime)
-	eTimeTxt, _ := os.ReadFile(*execTime)
-
-	rep, err := gotia.EvaluateShadowRun(&plan, bJSON, sJSON, string(bTimeTxt), string(aTimeTxt), string(eTimeTxt))
-	if err != nil {
-		return err
-	}
-
-	md := gotia.RenderShadowMarkdown(rep)
-	if *outPath != "" {
-		if err := os.WriteFile(*outPath, []byte(md), 0o644); err != nil {
-			return err
+	// Nothing is written to standard output until the plan is complete, so
+	// a reader never sees part of one.
+	fail := func(err any) int {
+		fmt.Fprintf(os.Stderr, "gotia: analysis failed: %v\n", err)
+		if *strict {
+			return 1
 		}
-	} else {
-		fmt.Print(md)
+		fmt.Fprintln(os.Stderr, "gotia: full suite")
+		fmt.Println(strings.Join(patterns, " "))
+		return 0
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			status = fail(fmt.Sprintf("internal error: %v", r))
+		}
+	}()
+
+	opts := gotia.Options{Dir: *dir, Base: *base, ExactBase: *exact, BaseDir: *baseDir, HeadDir: *headDir,
+		Patterns: patterns, ConfigFile: *config, CacheDir: *cacheDir, NoCache: *noCache}
+	if *tags != "" {
+		opts.BuildFlags = []string{"-tags=" + *tags}
+	}
+	plan, err := gotia.BuildPlan(opts)
+	if err != nil {
+		return fail(err)
 	}
 	if *jsonOut != "" {
-		return writeFormattedJSONFile(*jsonOut, rep)
-	}
-	return nil
-}
-
-func runVerifyCache(args []string) error {
-	fs := flag.NewFlagSet("verify-cache", flag.ContinueOnError)
-	key := fs.String("key", "default-canary", "Probe key name")
-	mode := fs.String("mode", "get-or-init", "Mode: put | get | get-or-init")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	store, err := factcache.Open()
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-
-	actionID := sha256.Sum256([]byte("gotia-canary:" + *key))
-	type canaryPayload struct {
-		Key     string `json:"key"`
-		Backend string `json:"backend"`
-	}
-
-	switch *mode {
-	case "put":
-		if err := store.Put(actionID, canaryPayload{Key: *key, Backend: store.Backend}); err != nil {
-			return err
+		data, err := json.Marshal(plan, json.Deterministic(true), jsontext.WithIndent("  "))
+		if err == nil {
+			err = os.WriteFile(*jsonOut, append(data, '\n'), 0o644)
 		}
-		fmt.Printf("PUT ok (backend=%s)\n", store.Backend)
-	case "get":
-		var got canaryPayload
-		hit, err := store.Get(actionID, &got)
-		if err != nil || !hit {
-			return fmt.Errorf("MISS (backend=%s)", store.Backend)
+		if err != nil {
+			return fail(err)
 		}
-		fmt.Printf("HIT (backend=%s, origin_backend=%s)\n", store.Backend, got.Backend)
-	case "get-or-init":
-		var got canaryPayload
-		hit, _ := store.Get(actionID, &got)
-		if hit {
-			fmt.Printf("PERSISTED_HIT (backend=%s, origin=%s)\n", store.Backend, got.Backend)
-			return nil
-		}
-		if err := store.Put(actionID, canaryPayload{Key: *key, Backend: store.Backend}); err != nil {
-			return err
-		}
-		fmt.Printf("COLD_INIT_WRITTEN (backend=%s)\n", store.Backend)
-	default:
-		return fmt.Errorf("unknown --mode %q", *mode)
 	}
-	return nil
-}
-
-func writeFormattedJSONFile(path string, val any) error {
-	b, err := json.Marshal(val, json.Deterministic(true), jsontext.WithIndent("  "))
-	if err != nil {
-		return err
+	if !*quiet {
+		plan.Summary(os.Stderr)
 	}
-	return os.WriteFile(path, append(b, '\n'), 0o644)
-}
-
-func writeFormattedJSONStdout(val any) error {
-	if err := json.MarshalWrite(os.Stdout, val, json.Deterministic(true), jsontext.WithIndent("  ")); err != nil {
-		return err
+	for _, line := range plan.Lines(*perPackage) {
+		fmt.Println(line)
 	}
-	_, err := os.Stdout.Write([]byte{'\n'})
-	return err
-}
-
-func createTempWorktree(repoDir, rev string) (string, func(), error) {
-	tmpDir, err := os.MkdirTemp("", "gotia-wt-*")
-	if err != nil {
-		return "", nil, err
-	}
-	cmd := exec.Command("git", "worktree", "add", "--detach", tmpDir, rev)
-	cmd.Dir = repoDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return "", nil, fmt.Errorf("%w: %s", err, string(out))
-	}
-	cleanup := func() {
-		rm := exec.Command("git", "worktree", "remove", "--force", tmpDir)
-		rm.Dir = repoDir
-		_ = rm.Run()
-		_ = os.RemoveAll(tmpDir)
-	}
-	return tmpDir, cleanup, nil
-}
-
-func splitFileLine(arg string) (string, string, bool) {
-	filePart, linePart, ok := strings.CutLast(arg, ":")
-	if !ok || filePart == "" || linePart == "" {
-		return "", "", false
-	}
-	return filepath.Clean(filePart), linePart, true
+	return 0
 }

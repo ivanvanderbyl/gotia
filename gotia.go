@@ -1,103 +1,122 @@
 //go:build go1.27
 
-// Package gotia provides a Go 1.27+ test-impact analyser for pull requests,
-// a line-level branch/mutation assertion explainer, and a CI shadow-mode auditor.
+// Package gotia selects the Go tests a change can affect.
+//
+// The selection is conservative: a test is left out only when the analysis
+// can show that no code it runs, no file it is known to read and no
+// dependency it links has changed. Whatever the analysis cannot read makes
+// it select more, up to the full suite.
 package gotia
 
 import (
-	"github.com/ivanvanderbyl/gotia/internal/audit"
-	"github.com/ivanvanderbyl/gotia/internal/explain"
-	"github.com/ivanvanderbyl/gotia/internal/factcache"
-	"github.com/ivanvanderbyl/gotia/internal/model"
-	"github.com/ivanvanderbyl/gotia/internal/selector"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/ivanvanderbyl/gotia/internal/changes"
+	"github.com/ivanvanderbyl/gotia/internal/index"
+	"github.com/ivanvanderbyl/gotia/internal/plan"
 )
 
 type (
-	DecisionKind      = model.DecisionKind
-	FallbackReason    = model.FallbackReason
-	CandidateDecision = model.CandidateDecision
-	PackageExecution  = model.PackageExecution
-	TestPlan          = model.TestPlan
-	PlanStats         = model.PlanStats
-	ExplainVerdict    = model.ExplainVerdict
-	ExplainReport     = model.ExplainReport
-	MutationOutcome   = model.MutationOutcome
-	ShadowAuditReport = audit.ShadowAuditReport
-	OmittedFailure    = audit.OmittedFailure
-	ResourceTiming    = audit.ResourceTiming
+	Plan          = plan.Plan
+	FullSuite     = plan.FullSuite
+	PackagePlan   = plan.PackagePlan
+	TestSelection = plan.TestSelection
+	FileChange    = plan.FileChange
+	ChangedDecl   = plan.ChangedDecl
+	Stats         = plan.Stats
+	Config        = plan.Config
+	MapRule       = plan.MapRule
 )
 
-const (
-	RunTest         = model.RunTest
-	RunSuiteMethod  = model.RunSuiteMethod
-	RunSuiteAll     = model.RunSuiteAll
-	RunPackage      = model.RunPackage
-	SkipUnreachable = model.SkipUnreachable
-	SkipOutsideCone = model.SkipOutsideCone
-
-	FallbackNone                 = model.FallbackNone
-	FallbackExternalModUpgrade   = model.FallbackExternalModUpgrade
-	FallbackInitOrGlobalChanged  = model.FallbackInitOrGlobalChanged
-	FallbackBuildOrEmbedChanged  = model.FallbackBuildOrEmbedChanged
-	FallbackSuiteLifecycleChange = model.FallbackSuiteLifecycleChange
-	FallbackDynamicUncertainty   = model.FallbackDynamicUncertainty
-	FallbackScanIncomplete       = model.FallbackScanIncomplete
-	FallbackDeletedOrNonGoFile   = model.FallbackDeletedOrNonGoFile
-
-	VerdictUnreachableStatic = model.VerdictUnreachableStatic
-	VerdictReachableUnobs    = model.VerdictReachableUnobs
-	VerdictObservedWeak      = model.VerdictObservedWeak
-	VerdictVerifiedStrong    = model.VerdictVerifiedStrong
-	VerdictUnsupported       = model.VerdictUnsupported
-)
-
-// PlanOptions configures a base-vs-head PR test-impact analysis run.
-type PlanOptions struct {
-	BaseDir    string
-	HeadDir    string
-	BaseRev    string
-	HeadRev    string
+// Options configure BuildPlan.
+type Options struct {
+	// Dir is a directory inside the checkout to analyse. The go command
+	// runs there, so it decides what Patterns mean. Default: ".".
+	Dir string
+	// Base is the git revision to compare the working tree with.
+	Base string
+	// ExactBase compares with Base itself. By default the comparison starts
+	// at the merge base of Base and HEAD, which is what a pull request
+	// changes.
+	ExactBase bool
+	// BaseDir and HeadDir compare two directory trees without git.
+	BaseDir, HeadDir string
+	// Patterns are the packages whose tests are candidates. Default: ./...
+	Patterns   []string
 	BuildFlags []string
+	// ConfigFile overrides the .gotia.json at the root of the tree.
+	ConfigFile string
+	// CacheDir overrides the gotia directory inside the Go build cache.
+	CacheDir string
+	NoCache  bool
 }
 
-// BuildPlan computes a conservative machine-readable TestPlan between BaseDir and HeadDir,
-// persisting reusable per-package facts via GOCACHEPROG or local GOCACHE.
-func BuildPlan(opts PlanOptions) (*TestPlan, error) {
-	store, err := factcache.Open()
+// BuildPlan analyses a change. When it returns an error the change was not
+// analysed and every test must run.
+func BuildPlan(opts Options) (*Plan, error) {
+	var src changes.Source
+	dir := opts.Dir
+	switch {
+	case opts.BaseDir != "" && opts.HeadDir != "":
+		base, err := filepath.Abs(opts.BaseDir)
+		if err != nil {
+			return nil, err
+		}
+		head, err := filepath.Abs(opts.HeadDir)
+		if err != nil {
+			return nil, err
+		}
+		src, dir = &changes.Dirs{Base: base, Head: head}, head
+	case opts.BaseDir != "" || opts.HeadDir != "":
+		return nil, errors.New("BaseDir and HeadDir go together")
+	case opts.Base == "":
+		return nil, errors.New("no base revision")
+	default:
+		if dir == "" {
+			dir = "."
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, err
+		}
+		dir = abs
+		git := &changes.Git{Dir: dir, Base: opts.Base, MergeBase: !opts.ExactBase}
+		if err := git.Resolve(); err != nil {
+			return nil, err
+		}
+		src = git
+	}
+
+	configFile := opts.ConfigFile
+	if configFile == "" {
+		configFile = filepath.Join(src.Root(), plan.ConfigName)
+	}
+	cfg, err := plan.LoadConfig(configFile)
 	if err != nil {
 		return nil, err
 	}
-	defer store.Close()
 
-	pl := &selector.Planner{
-		Cache:      store,
-		BuildFlags: opts.BuildFlags,
+	var cache index.Cache
+	if !opts.NoCache {
+		cacheDir := opts.CacheDir
+		if cacheDir == "" {
+			cmd := exec.Command("go", "env", "GOCACHE")
+			cmd.Dir = dir
+			out, err := cmd.Output()
+			if err != nil {
+				return nil, fmt.Errorf("go env GOCACHE: %w", err)
+			}
+			if gocache := strings.TrimSpace(string(out)); gocache != "" && gocache != "off" {
+				cacheDir = index.DefaultCacheDir(gocache)
+			}
+		}
+		if cacheDir != "" {
+			cache = index.DiskCache{Dir: cacheDir}
+		}
 	}
-	return pl.BuildPlan(opts.BaseDir, opts.HeadDir, opts.BaseRev, opts.HeadRev)
-}
-
-// RenderGoTestCLI formats a TestPlan as newline-delimited or coalesced `go test` arguments.
-func RenderGoTestCLI(plan *TestPlan, coalesce bool) string {
-	return selector.RenderGoTestCLI(plan, coalesce)
-}
-
-// ExplainLine analyses what tests establish about relFile:line inside repoRoot,
-// combining backward slicing, `-overlay` short-circuit/relational probes,
-// micro-mutation, and Go 1.27 `goroutineleak` detection.
-func ExplainLine(repoRoot, relFile string, line int, explicitReachingTests []string) (*ExplainReport, error) {
-	return explain.AnalyzeTarget(repoRoot, relFile, line, explicitReachingTests)
-}
-
-// EvaluateShadowRun compares a `gotia` TestPlan against baseline and shadow `go test -json` streams.
-func EvaluateShadowRun(
-	plan *TestPlan,
-	baselineJSON, shadowJSON []byte,
-	baselineTimeTxt, analysisTimeTxt, execTimeTxt string,
-) (*ShadowAuditReport, error) {
-	return audit.EvaluateShadowRun(plan, baselineJSON, shadowJSON, baselineTimeTxt, analysisTimeTxt, execTimeTxt)
-}
-
-// RenderShadowMarkdown formats a ShadowAuditReport as a GitHub Actions Markdown summary.
-func RenderShadowMarkdown(rep *ShadowAuditReport) string {
-	return audit.RenderMarkdownSummary(rep)
+	return plan.Build(plan.Options{Source: src, Dir: dir, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags, Config: cfg, Cache: cache})
 }
