@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -44,7 +45,16 @@ const usage = `Usage:
     the ones no test notices. The output is meant for a person or a model
     deciding which test to write next.
 
-Run 'gotia plan -h', 'gotia verify -h' or 'gotia explain -h' for the flags.
+  gotia audit --plan plan.json [test-output.json]
+
+    Compares a plan written by 'gotia plan --json' with the 'go test -json'
+    output of a run of every test, read from the file or standard input, and
+    lists the tests that failed but are not in the plan. Exits with status 1
+    if there is one. Run it beside the full suite before relying on
+    selection.
+
+Run 'gotia plan -h', 'gotia verify -h', 'gotia explain -h' or 'gotia audit -h'
+for the flags.
 `
 
 func main() {
@@ -57,6 +67,8 @@ func main() {
 		os.Exit(runPlan(os.Args[2:]))
 	case "verify":
 		os.Exit(runVerify(os.Args[2:]))
+	case "audit":
+		os.Exit(runAudit(os.Args[2:]))
 	case "explain":
 		os.Exit(runExplain(os.Args[2:]))
 	case "help", "-h", "--help":
@@ -230,5 +242,59 @@ func runExplain(args []string) int {
 		return 0
 	}
 	rep.Write(os.Stdout)
+	return 0
+}
+
+func runAudit(args []string) int {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	planFile := fs.String("plan", "", "plan written by 'gotia plan --json'")
+	asJSON := fs.Bool("json", false, "print the report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *planFile == "" || fs.NArg() > 1 {
+		fmt.Fprintln(os.Stderr, "gotia: usage: gotia audit --plan plan.json [test-output.json]")
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(os.Stderr, "gotia: audit: %v\n", err)
+		return 2
+	}
+	data, err := os.ReadFile(*planFile)
+	if err != nil {
+		return fail(err)
+	}
+	var plan gotia.Plan
+	if err := json.Unmarshal(data, &plan); err != nil {
+		return fail(fmt.Errorf("%s: %w", *planFile, err))
+	}
+	var events io.Reader = os.Stdin
+	if fs.NArg() == 1 && fs.Arg(0) != "-" {
+		f, err := os.Open(fs.Arg(0))
+		if err != nil {
+			return fail(err)
+		}
+		defer f.Close()
+		events = f
+	}
+	rep, err := gotia.Audit(&plan, events)
+	if err != nil {
+		return fail(err)
+	}
+	if *asJSON {
+		data, err := json.Marshal(rep, json.Deterministic(true), jsontext.WithIndent("  "))
+		if err != nil {
+			return fail(err)
+		}
+		os.Stdout.Write(append(data, '\n'))
+	} else {
+		for _, f := range rep.Omitted {
+			fmt.Printf("%s failed in the full run and is not in the plan\n", f)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "gotia audit: %d tests, %d failures, %d of them not in the plan\n", rep.Tests, len(rep.Failed), len(rep.Omitted))
+	if len(rep.Omitted) > 0 {
+		return 1
+	}
 	return 0
 }

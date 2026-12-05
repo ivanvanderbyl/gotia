@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ivanvanderbyl/gotia/internal/audit"
 	"github.com/ivanvanderbyl/gotia/internal/changes"
 	"github.com/ivanvanderbyl/gotia/internal/explain"
 	"github.com/ivanvanderbyl/gotia/internal/index"
@@ -221,4 +222,16 @@ func Explain(opts ExplainOptions) (*Explanation, error) {
 	}
 	return explain.Run(explain.Options{Dir: dir, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags, Cache: cache,
 		File: opts.File, Line: opts.Line, Timeout: opts.Timeout, MaxTests: opts.MaxTests, MaxPackages: opts.MaxPackages, Mutate: opts.Mutate, Log: opts.Log})
+}
+
+type (
+	AuditReport  = audit.Report
+	AuditFailure = audit.Failure
+)
+
+// Audit reads the `go test -json` output of a run of every test and reports
+// the failures that plan would not have run. Use it to try selection on a
+// repository while the full suite still decides the build.
+func Audit(plan *Plan, events io.Reader) (*AuditReport, error) {
+	return audit.Run(plan, events)
 }
