@@ -45,7 +45,7 @@ import (
 
 // Version changes whenever extraction changes, so cached facts from an older
 // analyser are never reused.
-const Version = "facts-3"
+const Version = "facts-4"
 
 // Node key prefixes.
 const (
@@ -55,6 +55,11 @@ const (
 	TestInitSuffix = "#init~test"
 	BoxPrefix      = "box:"
 	DispatchPrefix = "~"
+	// SourceNode stands for the text of every Go file in the workspace. A
+	// declaration that reads Go source from disk refers to it, because
+	// what it does can change with any edit to any file, including one
+	// that changes no declaration.
+	SourceNode = "source:go"
 	// SuitePrefix names the node that stands for "the Test methods of this
 	// testify suite type get run". The box of a suite type refers to it
 	// instead of to the Test methods, so that a runner whose suite type is
@@ -533,16 +538,51 @@ func (x *extractor) refsOf(root ast.Node) map[string]bool {
 		}
 	}
 
+	inTest := load.IsTestFile(x.in.Fset.Position(root.Pos()).Filename)
+	var runsCommand, namesTool bool
+	defer func() {
+		// Running the go command or git reads the working tree.
+		if runsCommand && namesTool {
+			refs[SourceNode] = true
+		}
+	}()
+
 	ast.PreorderStack(root, nil, func(n ast.Node, stack []ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.Ident:
 			if obj := info.Uses[n]; obj != nil {
 				x.useObject(obj, add)
+				if pkg := obj.Pkg(); pkg != nil {
+					switch {
+					case inspectsSource(pkg.Path()):
+						add(SourceNode)
+					case pkg.Path() == "os/exec" && (obj.Name() == "Command" || obj.Name() == "CommandContext"):
+						runsCommand = true
+					}
+				}
 			}
 			if inst, ok := info.Instances[n]; ok && boxesTypeArgs(info.Uses[n]) {
 				for ta := range inst.TypeArgs.Types() {
 					box(ta)
 				}
+			}
+
+		case *ast.BasicLit:
+			if n.Kind != token.STRING {
+				break
+			}
+			value, err := strconv.Unquote(n.Value)
+			if err != nil {
+				break
+			}
+			switch {
+			case value == "go" || value == "gofmt" || value == "git":
+				namesTool = true
+			case inTest && namesGoFile(value):
+				// A test that names a Go file is taken to read it. In
+				// other code the name is far more often part of a log
+				// line or a stack trace.
+				add(SourceNode)
 			}
 
 		case *ast.SelectorExpr:
@@ -885,6 +925,34 @@ func (x *extractor) addTest(d *ast.FuncDecl) {
 		t.Suites = x.suitesRun(d.Body)
 	}
 	x.out.Tests = append(x.out.Tests, t)
+}
+
+// inspectsSource reports whether using the package means reading Go source
+// or the package graph from disk.
+func inspectsSource(path string) bool {
+	switch path {
+	case "go/parser", "go/build", "go/importer":
+		return true
+	}
+	rest, ok := strings.CutPrefix(path, "golang.org/x/tools/go/")
+	return ok && !strings.HasPrefix(rest, "ast/") && !strings.HasPrefix(rest, "types/")
+}
+
+// namesGoFile reports whether s contains a name ending in ".go".
+func namesGoFile(s string) bool {
+	for i := 0; ; {
+		j := strings.Index(s[i:], ".go")
+		if j < 0 {
+			return false
+		}
+		i += j + len(".go")
+		if i == len(s) {
+			return true
+		}
+		if c := s[i]; !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_') {
+			return true
+		}
+	}
 }
 
 // isTestName applies the go command's rule: the prefix, then nothing or a

@@ -127,8 +127,8 @@ func (p *Plan) Summary(w io.Writer) {
 	if len(p.Packages) == 0 {
 		fmt.Fprintf(w, "gotia: no test can observe this change (%d files, %d test packages, %d ms)\n", len(p.Files), s.TestPackages, s.Millis)
 	} else {
-		fmt.Fprintf(w, "gotia: %d of %d test packages: %d in full, %d tests of %d selected in the rest (%d ms, index %d/%d cached)\n",
-			s.SelectedPackages, s.TestPackages, s.WholePackages, s.SelectedTests, s.TotalTests, s.Millis, s.Index.CacheHits, s.Index.Variants)
+		fmt.Fprintf(w, "gotia: %d of %d test packages: %d in full (%d tests), %d tests selected in the rest; the suite has %d tests (%d ms, index %d/%d cached)\n",
+			s.SelectedPackages, s.TestPackages, s.WholePackages, s.WholeTests, s.SelectedTests, s.TotalTests, s.Millis, s.Index.CacheHits, s.Index.Variants)
 	}
 	reasons := map[string]int{}
 	for _, pkg := range p.Packages {

@@ -305,7 +305,53 @@ func Who() string { return Derived{}.Name() }
 	"mainpkg/main_test.go":  "package mainpkg\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nvar ready = false\n\nfunc TestMain(m *testing.M) {\n\tready = true\n\tos.Exit(m.Run())\n}\n\nfunc TestReady(t *testing.T) {\n\tif !ready {\n\t\tt.Fatal()\n\t}\n}\n",
 	"mainpkg/doc.go":        "package mainpkg\n",
 	"Makefile":              "all:\n",
+	"guard/guard.go":        "package guard\n\nimport \"strings\"\n\n// Owner: payments\nfunc Name() string { return strings.ToUpper(\"guard\") }\n",
+	// Tests that read the package's source instead of calling it.
+	"guard/guard_test.go": `package guard
+
+import (
+	"go/parser"
+	"go/token"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestImports(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "guard.go", nil, parser.ImportsOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, imp := range f.Imports {
+		if imp.Path.Value == "\"os\"" {
+			t.Fatal("guard must not import os")
+		}
+	}
 }
+
+const sourceFile = "guard.go"
+
+func TestOwner(t *testing.T) {
+	src, err := os.ReadFile(sourceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "// Owner: payments") {
+		t.Fatal("no owner")
+	}
+}
+
+func TestName(t *testing.T) {
+	if Name() != "GUARD" {
+		t.Fatal(Name())
+	}
+}
+`,
+}
+
+// sourceReaders are the tests of fix/guard that read Go source from disk.
+// They run whenever a Go file changes, whatever the change is.
+var sourceReaders = []string{"TestImports", "TestOwner"}
 
 const whole = "*"
 
@@ -504,6 +550,37 @@ func TestPlan(t *testing.T) {
 			full:   true,
 		},
 		{
+			name: "import that a test finds by parsing the source",
+			edit: replace("guard/guard.go", "import \"strings\"\n", "import (\n\t\"os\"\n\t\"strings\"\n)\n\nfunc Env() string { return os.Getenv(\"GUARD\") }\n"),
+			want: selection{"fix/guard": sourceReaders},
+		},
+		{
+			name: "comment that a test reads",
+			edit: replace("guard/guard.go", "// Owner: payments", "// Owner: nobody"),
+			want: selection{"fix/guard": sourceReaders},
+		},
+		{
+			name:   "map rule on a Go file adds to the analysis of its declarations",
+			edit:   replace("fee/fee.go", "func Fee() int { return 2 }", "func Fee() int { return 3 }"),
+			config: plan.Config{Map: []plan.MapRule{{Paths: []string{"fee/fee.go"}, Packages: []string{"fix/island"}}}},
+			want: selection{
+				"fix/fee":      {"TestFee"},
+				"fix/checkout": {"TestTotal"},
+				"fix/suites":   {"TestFirst/TestTotal", "TestIndirect", "TestSecond/TestTotal"},
+				"fix/island":   {whole},
+			},
+		},
+		{
+			name:   "ignore rule does not hide compiled Go source",
+			edit:   replace("fee/fee.go", "func Fee() int { return 2 }", "func Fee() int { return 3 }"),
+			config: plan.Config{Ignore: []string{"fee/"}},
+			want: selection{
+				"fix/fee":      {"TestFee"},
+				"fix/checkout": {"TestTotal"},
+				"fix/suites":   {"TestFirst/TestTotal", "TestIndirect", "TestSecond/TestTotal"},
+			},
+		},
+		{
 			name: "go version",
 			edit: replace("go.mod", "module fix\n\ngo 1.27\n", "module fix\n\ngo 1.27.1\n"),
 			full: true,
@@ -540,6 +617,11 @@ func TestPlan(t *testing.T) {
 				for _, test := range pkg.Tests {
 					got[pkg.Package] = append(got[pkg.Package], test.Name)
 				}
+			}
+			if _, named := tc.want["fix/guard"]; !named && slices.Equal(got["fix/guard"], sourceReaders) {
+				// Expected of every change to a Go file; the cases that
+				// name fix/guard check it.
+				delete(got, "fix/guard")
 			}
 			if !tc.full && !maps.EqualFunc(got, tc.want, slices.Equal[[]string]) {
 				t.Errorf("selected %v\nwant     %v\n%s", got, tc.want, reasons(p))

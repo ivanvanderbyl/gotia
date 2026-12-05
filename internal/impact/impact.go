@@ -118,7 +118,7 @@ func New(pkgs map[string]*facts.Package) *Graph {
 	g.test = make([]bool, len(g.keys))
 	for n, key := range g.keys {
 		g.test[n] = testNodes[uint32(n)]
-		if strings.HasPrefix(key, facts.DispatchPrefix) {
+		if strings.HasPrefix(key, facts.DispatchPrefix) || key == facts.SourceNode {
 			continue
 		}
 		key = strings.TrimPrefix(strings.TrimPrefix(key, facts.BoxPrefix), facts.SuitePrefix)

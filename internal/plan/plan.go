@@ -130,17 +130,19 @@ type ChangedDecl struct {
 
 // Stats describes the analysis.
 type Stats struct {
-	TestPackages     int         `json:"test_packages"`
-	SelectedPackages int         `json:"selected_packages"`
-	WholePackages    int         `json:"whole_packages"`
-	SelectedTests    int         `json:"selected_tests"`
-	TotalTests       int         `json:"total_tests"`
-	Seeds            int         `json:"seeds"`
-	GraphNodes       int         `json:"graph_nodes"`
-	GraphEdges       int         `json:"graph_edges"`
-	BaseGraphLoaded  bool        `json:"base_graph_loaded"`
-	Index            index.Stats `json:"index"`
-	Millis           int64       `json:"analysis_ms"`
+	TestPackages     int `json:"test_packages"`
+	SelectedPackages int `json:"selected_packages"`
+	WholePackages    int `json:"whole_packages"`
+	// WholeTests counts the top-level tests of the packages run in full.
+	WholeTests      int         `json:"whole_package_tests"`
+	SelectedTests   int         `json:"selected_tests"`
+	TotalTests      int         `json:"total_tests"`
+	Seeds           int         `json:"seeds"`
+	GraphNodes      int         `json:"graph_nodes"`
+	GraphEdges      int         `json:"graph_edges"`
+	BaseGraphLoaded bool        `json:"base_graph_loaded"`
+	Index           index.Stats `json:"index"`
+	Millis          int64       `json:"analysis_ms"`
 }
 
 // side is one of the two trees being compared.
@@ -371,7 +373,9 @@ func Build(opts Options) (*Plan, error) {
 			return b.full("%s changed", ConfigName), nil
 		case opts.Config.full(f.Path):
 			return b.full("%s matches a full rule", f.Path), nil
-		case opts.Config.ignored(f.Path):
+		case opts.Config.ignored(f.Path) && !isGoFile(f.Path):
+			// An ignored Go file is still parsed: whether the rule
+			// applies depends on whether the file is compiled.
 		case name == "go.work" || name == "go.work.sum":
 			return b.full("%s changed", f.Path), nil
 		case isModuleFile(f.Path):
@@ -582,9 +586,22 @@ func Locate(opts Options, file string, line int) (*Target, error) {
 // the full suite.
 func (b *builder) classify(f changes.File) (reason string, err error) {
 	cfg := b.opts.Config
-	if cfg.ignored(f.Path) {
+	// Go source that is compiled into the build is always analysed. An
+	// ignore rule cannot hide it, and a map rule only adds to what the
+	// analysis finds.
+	compiled := false
+	if isGoFile(f.Path) {
+		headPkgs, _ := b.head.packagesOf(f.Path)
+		basePkgs, _ := b.base.packagesOf(f.Path)
+		compiled = len(headPkgs)+len(basePkgs) > 0
+	}
+	if cfg.ignored(f.Path) && !compiled {
 		b.note(f.Path, EffectIgnored, "matches an ignore rule")
 		return "", nil
+	}
+	if isGoFile(f.Path) {
+		// Tests that read Go source from disk can observe any edit.
+		b.seed(facts.SourceNode)
 	}
 	if pkgs := cfg.mapped(f.Path); len(pkgs) > 0 {
 		for _, pkg := range pkgs {
@@ -594,7 +611,9 @@ func (b *builder) classify(f changes.File) (reason string, err error) {
 			b.markDirty(pkg, "mapped file "+f.Path+" changed")
 		}
 		b.note(f.Path, EffectPackage, "map rule: "+strings.Join(pkgs, ", "))
-		return "", nil
+		if !compiled {
+			return "", nil
+		}
 	}
 
 	dir := path.Dir(f.Path)
@@ -977,6 +996,8 @@ func identity(p *meta.Package) string {
 // describe renders a graph node for people.
 func describe(node string) string {
 	switch {
+	case node == facts.SourceNode:
+		return "Go source files read from disk"
 	case strings.HasPrefix(node, facts.BoxPrefix):
 		return "values of " + declName(node[len(facts.BoxPrefix):]) + " passed as an interface"
 	case strings.HasPrefix(node, facts.SuitePrefix):
@@ -1113,6 +1134,7 @@ func (b *builder) selectTests() error {
 		b.plan.Stats.SelectedPackages++
 		if bn.out.Whole {
 			b.plan.Stats.WholePackages++
+			b.plan.Stats.WholeTests += len(bn.tests)
 		}
 		b.plan.Stats.SelectedTests += len(bn.out.Tests)
 	}
