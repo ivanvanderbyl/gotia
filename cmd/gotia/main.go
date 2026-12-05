@@ -5,12 +5,17 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +33,16 @@ const usage = `Usage:
 
     If the analysis fails, the plan is the full suite and the reason goes to
     standard error. Use --strict to exit with status 1 instead.
+
+    With --candidates FILE it also writes the packages to split across
+    shards, one import path per line, for 'depot tests split'.
+
+  gotia shard --plan plan.json [--packages FILE] [command...]
+
+    Prints the 'go test' arguments of the part of a plan written by
+    'gotia plan --json' that runs in the packages of one shard, read one per
+    line from the file or standard input. With a command, such as
+    'go test -json', runs it once for each line instead.
 
   gotia verify [flags] [packages]
 
@@ -53,8 +68,7 @@ const usage = `Usage:
     if there is one. Run it beside the full suite before relying on
     selection.
 
-Run 'gotia plan -h', 'gotia verify -h', 'gotia explain -h' or 'gotia audit -h'
-for the flags.
+Run 'gotia <command> -h' for the flags of a command.
 `
 
 func main() {
@@ -65,6 +79,8 @@ func main() {
 	switch os.Args[1] {
 	case "plan":
 		os.Exit(runPlan(os.Args[2:]))
+	case "shard":
+		os.Exit(runShard(os.Args[2:]))
 	case "verify":
 		os.Exit(runVerify(os.Args[2:]))
 	case "audit":
@@ -91,11 +107,16 @@ func runPlan(args []string) (status int) {
 	noCache := fs.Bool("no-cache", false, "do not read or write the fact cache")
 	tags := fs.String("tags", "", "build tags, as for go test -tags")
 	jsonOut := fs.String("json", "", "also write the plan, with the reason for every selection, to this file")
+	candidates := fs.String("candidates", "", "also write the packages to split across shards to this file, one per line;\nwith --json, a failed analysis then writes a full-suite plan")
 	perPackage := fs.Bool("per-package", false, "one go test invocation per package, with exactly its tests")
 	strict := fs.Bool("strict", false, "exit with status 1 when the analysis fails, instead of selecting the full suite")
 	quiet := fs.Bool("q", false, "do not print the summary to standard error")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	var buildFlags []string
+	if *tags != "" {
+		buildFlags = []string{"-tags=" + *tags}
 	}
 	patterns := fs.Args()
 	if len(patterns) == 0 {
@@ -118,6 +139,16 @@ func runPlan(args []string) (status int) {
 			return 1
 		}
 		fmt.Fprintln(os.Stderr, "gotia: full suite")
+		if *candidates != "" {
+			// The shards need a plan and candidates to split, so a failed
+			// analysis writes the full suite in both forms.
+			full := &gotia.Plan{Patterns: patterns, Full: &gotia.FullSuite{Reason: fmt.Sprint(err)},
+				Packages: []gotia.PackagePlan{}, Files: []gotia.FileChange{}, Changed: []gotia.ChangedDecl{}}
+			if err := writeShardFiles(full, *jsonOut, *candidates, *dir, buildFlags); err != nil {
+				fmt.Fprintf(os.Stderr, "gotia: %v\n", err)
+				return 1
+			}
+		}
 		fmt.Println(strings.Join(patterns, " "))
 		return 0
 	}
@@ -128,22 +159,13 @@ func runPlan(args []string) (status int) {
 	}()
 
 	opts := gotia.Options{Dir: *dir, Base: *base, ExactBase: *exact, BaseDir: *baseDir, HeadDir: *headDir,
-		Patterns: patterns, ConfigFile: *config, CacheDir: *cacheDir, NoCache: *noCache}
-	if *tags != "" {
-		opts.BuildFlags = []string{"-tags=" + *tags}
-	}
+		Patterns: patterns, ConfigFile: *config, CacheDir: *cacheDir, NoCache: *noCache, BuildFlags: buildFlags}
 	plan, err := gotia.BuildPlan(opts)
 	if err != nil {
 		return fail(err)
 	}
-	if *jsonOut != "" {
-		data, err := json.Marshal(plan, json.Deterministic(true), jsontext.WithIndent("  "))
-		if err == nil {
-			err = os.WriteFile(*jsonOut, append(data, '\n'), 0o644)
-		}
-		if err != nil {
-			return fail(err)
-		}
+	if err := writeShardFiles(plan, *jsonOut, *candidates, *dir, buildFlags); err != nil {
+		return fail(err)
 	}
 	if !*quiet {
 		plan.Summary(os.Stderr)
@@ -152,6 +174,114 @@ func runPlan(args []string) (status int) {
 		fmt.Println(line)
 	}
 	return 0
+}
+
+// writeShardFiles writes the JSON plan and the candidates file of a plan,
+// each when its name is set.
+func writeShardFiles(plan *gotia.Plan, jsonOut, candidates, dir string, buildFlags []string) error {
+	if jsonOut != "" {
+		data, err := json.Marshal(plan, json.Deterministic(true), jsontext.WithIndent("  "))
+		if err == nil {
+			err = os.WriteFile(jsonOut, append(data, '\n'), 0o644)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if candidates == "" {
+		return nil
+	}
+	var pkgs []string
+	if plan.Full == nil {
+		for _, p := range plan.Packages {
+			pkgs = append(pkgs, p.Package)
+		}
+	} else {
+		// Every package of the patterns is a candidate. If they cannot be
+		// listed, the patterns themselves are: whichever shard is given
+		// them runs the full suite.
+		cmd := exec.Command("go", slices.Concat([]string{"list"}, buildFlags, []string{"--"}, plan.Patterns)...)
+		cmd.Dir = dir
+		cmd.Stderr = os.Stderr
+		out, err := cmd.Output()
+		if err == nil {
+			pkgs = strings.Fields(string(out))
+		} else {
+			fmt.Fprintf(os.Stderr, "gotia: go list: %v; the patterns are the only candidate\n", err)
+			pkgs = []string{strings.Join(plan.Patterns, " ")}
+		}
+	}
+	var buf bytes.Buffer
+	for _, p := range pkgs {
+		buf.WriteString(p + "\n")
+	}
+	return os.WriteFile(candidates, buf.Bytes(), 0o644)
+}
+
+func runShard(args []string) int {
+	fs := flag.NewFlagSet("shard", flag.ContinueOnError)
+	planFile := fs.String("plan", "", "plan written by 'gotia plan --json'")
+	pkgFile := fs.String("packages", "-", "the packages of this shard, one per line, such as the output of 'depot tests split'; - reads standard input")
+	perPackage := fs.Bool("per-package", false, "one go test invocation per package, with exactly its tests")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *planFile == "" {
+		fmt.Fprintln(os.Stderr, "gotia: usage: gotia shard --plan plan.json [--packages FILE] [command...]")
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(os.Stderr, "gotia: shard: %v\n", err)
+		return 2
+	}
+	data, err := os.ReadFile(*planFile)
+	if err != nil {
+		return fail(err)
+	}
+	var plan gotia.Plan
+	if err := json.Unmarshal(data, &plan); err != nil {
+		return fail(fmt.Errorf("%s: %w", *planFile, err))
+	}
+	var in io.Reader = os.Stdin
+	if *pkgFile != "-" {
+		f, err := os.Open(*pkgFile)
+		if err != nil {
+			return fail(err)
+		}
+		defer f.Close()
+		in = f
+	}
+	var pkgs []string
+	sc := bufio.NewScanner(in)
+	for sc.Scan() {
+		if line := strings.TrimSpace(sc.Text()); line != "" {
+			pkgs = append(pkgs, line)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fail(err)
+	}
+	lines := plan.Shard(pkgs).Lines(*perPackage)
+	if fs.NArg() == 0 {
+		for _, line := range lines {
+			fmt.Println(line)
+		}
+		return 0
+	}
+	// Every invocation runs even when one fails, so the shard reports all
+	// its failures.
+	status := 0
+	for _, line := range lines {
+		cmd := exec.Command(fs.Arg(0), slices.Concat(fs.Args()[1:], strings.Fields(line))...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() < 0 {
+				return fail(err)
+			}
+			status = 1
+		}
+	}
+	return status
 }
 
 func runVerify(args []string) int {
