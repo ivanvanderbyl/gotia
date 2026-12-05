@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Scrub Removed Pre-1.27 GODEBUG Flags
+        run: |
+          if [[ "${GODEBUG:-}" == *"asynctimerchan"* || "${GODEBUG:-}" == *"gotypesalias"* ]]; then
+            echo "Unsupported pre-1.27 GODEBUG setting detected: $GODEBUG" >&2
+            exit 1
+          fi
+      - name: Tidy & Vet
+        run: |
+          go vet ./...
+      - name: Build CLI
+        run: |
+          go build -v ./cmd/gotia
+      - name: Run Unit & Integration Acceptance Suite
+        run: |
+          go test -v -race ./...
