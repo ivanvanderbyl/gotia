@@ -121,11 +121,11 @@ type Doc struct {
 	A int ` + "`json:\"a\"`" + `
 }
 `,
-	"fee/rates.txt":          "standard\n",
-	"fee/testdata/tier.txt":  "gold\n",
-	"fee/fee_windows.go":     "package fee\n\nfunc windowsOnly() int { return 1 }\n",
-	"fee/internal_test.go":   "package fee\n\nimport \"testing\"\n\nfunc TestHelperValue(t *testing.T) {\n\tif helper() != 1 {\n\t\tt.Fatal(helper())\n\t}\n}\n\nfunc TestHelperTwice(t *testing.T) {\n\tif helper()+helper() != 2 {\n\t\tt.Fatal()\n\t}\n}\n\nfunc helper() int { return 1 }\n",
-	"fee/example_test.go":    "package fee_test\n\nimport (\n\t\"fmt\"\n\n\t\"fix/fee\"\n)\n\nfunc ExampleRate() {\n\tfmt.Println(fee.Rate())\n\t// Output: 5\n}\n",
+	"fee/rates.txt":         "standard\n",
+	"fee/testdata/tier.txt": "gold\n",
+	"fee/fee_windows.go":    "package fee\n\nfunc windowsOnly() int { return 1 }\n",
+	"fee/internal_test.go":  "package fee\n\nimport \"testing\"\n\nfunc TestHelperValue(t *testing.T) {\n\tif helper() != 1 {\n\t\tt.Fatal(helper())\n\t}\n}\n\nfunc TestHelperTwice(t *testing.T) {\n\tif helper()+helper() != 2 {\n\t\tt.Fatal()\n\t}\n}\n\nfunc helper() int { return 1 }\n",
+	"fee/example_test.go":   "package fee_test\n\nimport (\n\t\"fmt\"\n\n\t\"fix/fee\"\n)\n\nfunc ExampleRate() {\n\tfmt.Println(fee.Rate())\n\t// Output: 5\n}\n",
 	"fee/fee_test.go": `package fee_test
 
 import (

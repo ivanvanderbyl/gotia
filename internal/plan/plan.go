@@ -446,6 +446,138 @@ func Build(opts Options) (*Plan, error) {
 	return b.plan, nil
 }
 
+// Target is a function found by Locate.
+type Target struct {
+	Package string
+	// Name is the function name, or "Type.Method".
+	Name string
+	// File is the absolute path of the file, and Line and End the lines the
+	// declaration spans.
+	File      string
+	Line, End int
+	// PackageDir and PackageName are where and under what name the package
+	// is compiled.
+	PackageDir, PackageName string
+	// Runs are the tests that depend on the function, one entry per test
+	// or testify suite method.
+	Runs []TestRun
+}
+
+// TestRun is one test that can be run on its own.
+type TestRun struct {
+	// Package is the package whose test binary holds the test, and Dir its
+	// directory.
+	Package, Dir string
+	// Name is a top-level test, or "Runner/Method" for a suite method.
+	Name string
+	// Why is the chain of references from the test to the function. It is
+	// empty when the whole package was selected, and Reason then says why.
+	Why    []string
+	Reason string
+}
+
+// Locate finds the function declared around file:line and the tests that
+// depend on it. file is absolute or relative to opts.Dir.
+func Locate(opts Options, file string, line int) (*Target, error) {
+	if len(opts.Patterns) == 0 {
+		opts.Patterns = []string{"./..."}
+	}
+	if !filepath.IsAbs(file) {
+		file = filepath.Join(opts.Dir, file)
+	}
+	file = canonical(file)
+	g, err := meta.Load(meta.Options{Dir: opts.Dir, BuildFlags: opts.BuildFlags, Patterns: opts.Patterns})
+	if err != nil {
+		return nil, err
+	}
+	var owner *meta.Package
+	for _, id := range g.Order {
+		p := g.Packages[id]
+		if !p.Indexed() || p.IsRecompiled() {
+			continue
+		}
+		for _, src := range p.SourceFiles() {
+			if canonical(src) == file && (owner == nil || p.IsInternalTest()) {
+				owner = p
+			}
+		}
+	}
+	if owner == nil {
+		return nil, fmt.Errorf("%s is not a source file of a package matched by %s", file, strings.Join(opts.Patterns, " "))
+	}
+	if load.IsTestFile(file) {
+		return nil, fmt.Errorf("%s is a test file", file)
+	}
+	idx, err := index.Build(g, opts.Cache, opts.BuildFlags)
+	if err != nil {
+		return nil, err
+	}
+	fp := idx.Packages[owner.Path()]
+	if fp == nil {
+		return nil, fmt.Errorf("no facts for %s", owner.Path())
+	}
+	var found *facts.Decl
+	for i, d := range fp.Decls {
+		if d.File == filepath.Base(file) && (d.Kind == 'f' || d.Kind == 'm') && d.Line <= line && line <= d.End {
+			found = &fp.Decls[i]
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("%s:%d is not inside a function or method", file, line)
+	}
+	b := &builder{opts: opts, idx: idx, head: newSide(opts.Dir, g), seeds: map[string]bool{},
+		changed: map[string]*ChangedDecl{}, dirty: map[string]string{}}
+	b.plan = &Plan{Patterns: opts.Patterns, Packages: []PackagePlan{}, Files: []FileChange{}, Changed: []ChangedDecl{}}
+	b.seed(facts.DeclNode(owner.Path(), found.Key))
+	if err := b.selectTests(); err != nil {
+		return nil, err
+	}
+	t := &Target{Package: owner.Path(), Name: found.Key, File: file, Line: found.Line, End: found.End,
+		PackageDir: owner.Dir, PackageName: owner.Name}
+	dirs := map[string]string{}
+	for _, p := range g.Packages {
+		dirs[p.Path()] = p.Dir
+	}
+	for _, pp := range b.plan.Packages {
+		dir := dirs[pp.Package]
+		if !pp.Whole {
+			for _, sel := range pp.Tests {
+				t.Runs = append(t.Runs, TestRun{Package: pp.Package, Dir: dir, Name: sel.Name, Why: sel.Why})
+			}
+			continue
+		}
+		// The whole binary depends on the function. Its tests are still
+		// run one at a time, so that each can be told apart.
+		var names []string
+		for _, path := range []string{pp.Package, pp.Package + "_test"} {
+			fp := idx.Packages[path]
+			if fp == nil {
+				continue
+			}
+			for _, test := range fp.Tests {
+				if test.Kind == 'M' {
+					continue
+				}
+				methods := 0
+				for _, s := range test.Suites {
+					for _, m := range s.Methods {
+						names = append(names, test.Name+"/"+m.Name)
+						methods++
+					}
+				}
+				if methods == 0 {
+					names = append(names, test.Name)
+				}
+			}
+		}
+		slices.Sort(names)
+		for _, name := range slices.Compact(names) {
+			t.Runs = append(t.Runs, TestRun{Package: pp.Package, Dir: dir, Name: name, Reason: pp.Reason})
+		}
+	}
+	return t, nil
+}
+
 // classify records what one changed file means. A non-empty reason selects
 // the full suite.
 func (b *builder) classify(f changes.File) (reason string, err error) {

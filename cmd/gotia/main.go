@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,7 +35,16 @@ const usage = `Usage:
     that the analysis says it cannot reach. Exits with status 1 if there is
     one, because selection could then skip a test it should not.
 
-Run 'gotia plan -h' or 'gotia verify -h' for the flags.
+  gotia explain [flags] file.go:line [packages]
+
+    Says how well the tests exercise the function around that line: which
+    tests depend on it, which arm of every branch each test takes, which way
+    every condition goes, and whether a comparison was ever tried with its
+    operands equal. With --mutate it also inverts each condition and reports
+    the ones no test notices. The output is meant for a person or a model
+    deciding which test to write next.
+
+Run 'gotia plan -h', 'gotia verify -h' or 'gotia explain -h' for the flags.
 `
 
 func main() {
@@ -47,6 +57,8 @@ func main() {
 		os.Exit(runPlan(os.Args[2:]))
 	case "verify":
 		os.Exit(runVerify(os.Args[2:]))
+	case "explain":
+		os.Exit(runExplain(os.Args[2:]))
 	case "help", "-h", "--help":
 		fmt.Fprint(os.Stdout, usage)
 	default:
@@ -168,5 +180,55 @@ func runVerify(args []string) int {
 	if len(rep.Violations) > 0 {
 		return 1
 	}
+	return 0
+}
+
+func runExplain(args []string) int {
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	dir := fs.String("C", ".", "directory inside the checkout; the go command runs there")
+	cacheDir := fs.String("cache-dir", "", "fact cache directory (default: gotia inside GOCACHE)")
+	tags := fs.String("tags", "", "build tags, as for go test -tags")
+	timeout := fs.Duration("timeout", 2*time.Minute, "time limit for each test run")
+	maxTests := fs.Int("max-tests", 50, "tests to run, the nearest to the function first; 0 runs every test that depends on it")
+	maxPackages := fs.Int("max-packages", 3, "test binaries to build for those tests, the function's own package first; 0 builds all")
+	mutate := fs.Bool("mutate", false, "invert each condition in turn and rerun the tests that evaluate it")
+	asJSON := fs.Bool("json", false, "print the report as JSON")
+	quiet := fs.Bool("q", false, "do not print progress to standard error")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() == 0 {
+		fmt.Fprintln(os.Stderr, "gotia: explain needs a position such as pkg/fee/fee.go:42")
+		return 2
+	}
+	file, lineText, ok := strings.Cut(fs.Arg(0), ":")
+	line, err := strconv.Atoi(lineText)
+	if !ok || err != nil || line < 1 {
+		fmt.Fprintf(os.Stderr, "gotia: %q is not a position such as pkg/fee/fee.go:42\n", fs.Arg(0))
+		return 2
+	}
+	opts := gotia.ExplainOptions{Dir: *dir, Patterns: fs.Args()[1:], CacheDir: *cacheDir, File: file, Line: line,
+		Timeout: *timeout, MaxTests: *maxTests, MaxPackages: *maxPackages, Mutate: *mutate}
+	if !*quiet {
+		opts.Log = os.Stderr
+	}
+	if *tags != "" {
+		opts.BuildFlags = []string{"-tags=" + *tags}
+	}
+	rep, err := gotia.Explain(opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gotia: explain: %v\n", err)
+		return 2
+	}
+	if *asJSON {
+		data, err := json.Marshal(rep, json.Deterministic(true), jsontext.WithIndent("  "))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gotia: explain: %v\n", err)
+			return 2
+		}
+		os.Stdout.Write(append(data, '\n'))
+		return 0
+	}
+	rep.Write(os.Stdout)
 	return 0
 }
