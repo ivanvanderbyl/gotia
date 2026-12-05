@@ -27,6 +27,7 @@ go install github.com/ivanvanderbyl/gotia/cmd/gotia@latest
 | Command | Purpose |
 |---|---|
 | `gotia plan` | Print the `go test` arguments for the tests a change can affect. |
+| `gotia shard` | Print or run the part of a plan that falls in one shard's packages. |
 | `gotia audit` | Compare a plan with a run of every test, and list failures the plan leaves out. |
 | `gotia verify` | Check the analysis of a repository against what its tests execute. |
 | `gotia explain` | Report which branches and conditions of one function the tests exercise. |
@@ -91,6 +92,136 @@ xargs -r -L1 go test < gotia-args.txt
 gotia keeps an index in a `gotia` directory inside the Go build cache. Restore
 the Go build cache between CI runs to keep the index. Use `--cache-dir` to
 store the index elsewhere.
+
+## Split a plan across shards
+
+`gotia plan --candidates FILE` also writes the packages of the plan to split,
+one import path per line. A tool that splits by package, such as
+[`depot tests split`](https://depot.dev/docs/ci/how-to-guides/split-tests),
+gives each shard some of them. `gotia shard` reads the packages of one shard
+and prints the `go test` arguments of the part of the plan in those packages,
+with the same `-run` filters as the unsharded plan:
+
+```bash
+gotia plan --base origin/main --json plan.json --candidates candidates.txt > /dev/null
+depot tests split --candidates-file candidates.txt --candidate-type classname \
+  --timings-type classname --index 0 --total 2 > shard.txt
+gotia shard --plan plan.json --packages shard.txt
+```
+
+Shards that are given every candidate between them run every test the plan
+selects, and no package runs in two shards. With a command after the flags,
+`gotia shard` runs it once for each line instead, and exits with status 1 if
+any run fails. With `go test -json` as the command, gotestsum can record the
+shard in one JUnit report, whose classnames are the package import paths that
+Depot keeps timings for:
+
+```bash
+gotestsum --junitfile junit.xml --jsonfile test-output.json --raw-command -- \
+  gotia shard --plan plan.json --packages shard.txt -- go test -json -timeout=4m
+depot tests report junit.xml
+```
+
+When the analysis fails, `--candidates` lists every package of the patterns
+and `--json` writes a full-suite plan, so each shard runs its packages in full.
+An empty candidates file means no test can observe the change. Without
+`--candidates`, `gotia plan` behaves as described above.
+
+## Run as a GitHub Action
+
+The action builds gotia from its own revision, restores and saves the index
+with `actions/cache`, writes the plan to `$RUNNER_TEMP` and adds the summary
+to the job summary. It needs Go on `PATH` and a checkout with the merge base,
+so check out with `fetch-depth: 0`. Run it before anything writes into the
+checkout: gotia counts untracked files as changes, and the action warns about
+them.
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- uses: actions/setup-go@v5
+  with:
+    go-version-file: go.mod
+- id: gotia
+  uses: ivanvanderbyl/gotia@<commit>
+- run: xargs -r -L1 go test < "${{ steps.gotia.outputs.args }}"
+```
+
+| Input | Default | Meaning |
+|---|---|---|
+| `base` | the pull request's base commit | Revision to compare with. Without one, the plan is the full suite. |
+| `packages` | `./...` | Package patterns, separated by spaces. |
+| `working-directory` | `.` | Where the go command runs. |
+| `strict` | `false` | Fail the step when the analysis fails. |
+| `shards` | `0` | Most shards to split across. `0` does not shard. |
+| `args` | | More `gotia plan` flags, such as `--tags=integration`. |
+| `cache` | `true` | Restore and save the index, keyed on `go.sum`. |
+| `cache-dir` | `~/.cache/gotia` | Index directory. |
+
+Outputs: `plan` (JSON plan path), `args` (argument lines path), `run`
+(`true` when any test runs), `full-suite`, and with `shards` above 0,
+`candidates` (path), `shard-count` (at most one shard per package) and
+`shard-matrix` (such as `[0,1]`).
+
+To shard on Depot CI, plan in one job and pass the plan and candidates to a
+matrix. Every shard must split the same candidates file with the same total:
+
+```yaml
+jobs:
+  plan:
+    runs-on: depot-ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.gotia.outputs.shard-matrix }}
+      shards: ${{ steps.gotia.outputs.shard-count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - id: gotia
+        uses: ivanvanderbyl/gotia@<commit>
+        with:
+          shards: 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gotia-plan
+          path: |
+            ${{ steps.gotia.outputs.plan }}
+            ${{ steps.gotia.outputs.candidates }}
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.shards != '0'
+    runs-on: depot-ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          name: gotia-plan
+          path: ${{ runner.temp }}/gotia
+      - run: |
+          go install github.com/ivanvanderbyl/gotia/cmd/gotia@<commit>
+          go install gotest.tools/gotestsum@latest
+      - run: |
+          depot tests split --candidates-file "$RUNNER_TEMP/gotia/candidates.txt" \
+            --candidate-type classname --timings-type classname \
+            --index ${{ matrix.shard }} --total ${{ needs.plan.outputs.shards }} > "$RUNNER_TEMP/shard.txt"
+          gotestsum --junitfile junit.xml --jsonfile test-output.json --raw-command -- \
+            gotia shard --plan "$RUNNER_TEMP/gotia/plan.json" --packages "$RUNNER_TEMP/shard.txt" \
+            -- go test -json -timeout=4m
+      - if: always()
+        run: depot tests report junit.xml
+```
 
 ## What a change selects
 

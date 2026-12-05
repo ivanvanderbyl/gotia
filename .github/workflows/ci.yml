@@ -22,3 +22,37 @@ jobs:
         run: go build ./cmd/gotia
       - name: Test
         run: go test -race ./...
+
+  # Runs the action in this repository on its own change, then every shard
+  # it plans, the way a matrix would.
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - id: gotia
+        uses: ./
+        with:
+          base: ${{ github.event.pull_request.base.sha || github.event.before }}
+          shards: 2
+      - name: Run each shard
+        env:
+          MATRIX: ${{ steps.gotia.outputs.shard-matrix }}
+          TOTAL: ${{ steps.gotia.outputs.shard-count }}
+          PLAN: ${{ steps.gotia.outputs.plan }}
+          CANDIDATES: ${{ steps.gotia.outputs.candidates }}
+        run: |
+          echo "full suite: ${{ steps.gotia.outputs.full-suite }}, shards: $MATRIX"
+          : > "$RUNNER_TEMP/test-output.json"
+          # Round robin stands in for depot tests split.
+          for i in $(jq -r '.[]' <<< "$MATRIX"); do
+            awk -v i="$i" -v n="$TOTAL" '(NR - 1) % n == i' "$CANDIDATES" > "$RUNNER_TEMP/shard-$i.txt"
+            gotia shard --plan "$PLAN" --packages "$RUNNER_TEMP/shard-$i.txt"
+            gotia shard --plan "$PLAN" --packages "$RUNNER_TEMP/shard-$i.txt" -- go test -json >> "$RUNNER_TEMP/test-output.json"
+          done
+          gotia audit --plan "$PLAN" "$RUNNER_TEMP/test-output.json"
