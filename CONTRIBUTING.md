@@ -1,0 +1,61 @@
+# Contributing
+
+Bug reports and pull requests are welcome.
+
+For substantial changes, open an issue first so we can agree on the
+approach. Small fixes can go straight to a pull request.
+
+## Bug reports
+
+Include the gotia version, the Go version, the command you ran and the
+summary that gotia printed to standard error. A minimal repository that
+reproduces the problem helps most.
+
+If gotia left out a test that a change affects, say which test and which
+change. `gotia plan --json FILE` writes the reason for every selection, and
+the output of `gotia audit` or `gotia verify` shows the gap. Remove
+credentials and private code from anything you attach.
+
+## Pull requests
+
+- Explain the problem and how your change fixes it.
+- Keep changes focused.
+- Add or update tests when behaviour changes. A change to which tests gotia
+  selects needs a case in
+  [internal/plan/plan_test.go](internal/plan/plan_test.go).
+- Keep the rule that gotia may select too many tests, but not too few. When
+  the analysis cannot decide, it selects more tests.
+- Use the Go version specified in [go.mod](go.mod) and format Go code with
+  `gofmt`.
+- Run `go vet ./...` and `go test ./...` before submitting. The tests build
+  and run a fixture module, which takes a few minutes. `go test -short ./...`
+  skips the slowest of them. Say which checks you could not run.
+- Update [README.md](README.md) when a command, a flag, or an input or
+  output of the action changes.
+- Do not include credentials, private data, or confidential material.
+
+CI checks the formatting, runs `go vet`, and runs the tests that gotia
+selects for the pull request with the race detector. It also runs the GitHub
+Action of this repository on the pull request. If you add a file that is not
+Go source, say what a change to it means in [.gotia.json](.gotia.json).
+Without a rule, a change to such a file can run every test.
+
+Every pull request merged into `main` is released with the next patch
+version, so a pull request must leave `main` ready to release.
+
+## Licence and permission
+
+By submitting a contribution for inclusion in this project, you agree
+to license it under the [Apache License 2.0](LICENSE), without additional
+terms.
+
+You confirm that you have the right to submit the contribution under
+that licence, including any required permission from your employer or
+another copyright owner.
+
+If your contribution includes third-party material, identify its source
+and licence in the pull request, and preserve applicable copyright and
+licence notices.
+
+You retain ownership of your contributions. No copyright assignment
+or separate contributor licence agreement is required.
