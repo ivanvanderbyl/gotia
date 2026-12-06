@@ -165,24 +165,44 @@ An empty candidates file means no test can observe the change. Without
 
 ## Run as a GitHub Action
 
-The action builds gotia from its own revision, restores and saves the index
-with `actions/cache`, writes the plan to `$RUNNER_TEMP` and adds the summary
-to the job summary. It needs Go on `PATH` and a checkout with the merge base,
-so check out with `fetch-depth: 0`. Run it before anything writes into the
-checkout: gotia counts untracked files as changes, and the action warns about
-them.
+The action plans the tests for a change and, when you ask it to, runs them:
 
 ```yaml
 - uses: actions/checkout@v4
-  with:
-    fetch-depth: 0
 - uses: actions/setup-go@v5
   with:
     go-version-file: go.mod
+- uses: ivanvanderbyl/gotia@<commit>
+  with:
+    test-flags: -race
+```
+
+With `test-flags`, the action runs `go test` with those flags once for each
+line of the plan, and the step fails if an invocation fails. Set `test: true`
+to run the tests without more flags. Without either input, the action only
+plans, and you run the plan yourself:
+
+```yaml
 - id: gotia
   uses: ivanvanderbyl/gotia@<commit>
-- run: xargs -r -L1 go test < "${{ steps.gotia.outputs.args }}"
+- run: xargs -r -L1 go test < "${{ steps.gotia.outputs.args-file }}"
 ```
+
+The action builds gotia from its own revision, restores and saves the index
+with `actions/cache`, writes the plan to `$RUNNER_TEMP` and adds the summary
+to the job summary.
+
+- **Go:** The action needs Go 1.21 or later on `PATH`. When that Go is older
+  than 1.27, the action downloads Go 1.27 to build gotia. The plan and the
+  tests still use your Go.
+- **Checkout:** The default checkout of one commit is enough. The action
+  fetches up to 1000 commits of history from `origin` to find the merge base
+  with `base`. If it cannot, it warns and the plan is the full suite. Check
+  out with `fetch-depth: 0` in that case.
+- **Order:** Run the action before anything writes into the checkout. gotia
+  counts untracked files as changes, and the action warns about them.
+- **Events:** `base` defaults to the base commit of a pull request. On other
+  events, such as a push, the plan is the full suite unless you set `base`.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -191,11 +211,14 @@ them.
 | `working-directory` | `.` | Where the go command runs. |
 | `strict` | `false` | Fail the step when the analysis fails. |
 | `shards` | `0` | Most shards to split across. `0` does not shard. |
-| `args` | | More `gotia plan` flags, such as `--tags=integration`. |
+| `tags` | | Build tags, as for `go test -tags`, for the plan and for the tests the action runs. |
+| `plan-flags` | | More `gotia plan` flags, such as `--per-package`, separated by spaces. |
+| `test` | `false` | Run the tests of the plan after planning. |
+| `test-flags` | | `go test` flags, such as `-race`, separated by spaces. Setting them also runs the tests. `-run` and `-tags` are not allowed: the plan sets `-run`, and `tags` sets the build tags. |
 | `cache` | `true` | Restore and save the index, keyed on `go.sum`. |
 | `cache-dir` | `~/.cache/gotia` | Index directory. |
 
-Outputs: `plan` (JSON plan path), `args` (argument lines path), `run`
+Outputs: `plan` (JSON plan path), `args-file` (argument lines path), `run`
 (`true` when any test runs), `full-suite`, and with `shards` above 0,
 `matrix` (a job matrix with the `go test` arguments of each shard),
 `candidates` (path), `shard-count` (at most one shard per package) and
@@ -225,8 +248,6 @@ jobs:
       matrix: ${{ steps.gotia.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -255,6 +276,8 @@ jobs:
 
 - **Keep the `if`.** When no test can observe the change, `include` is empty,
   and GitHub Actions fails a job whose matrix has no entries.
+- **Add your own flags.** Put flags such as `-race` after `go test`. If you
+  set the `tags` input, also pass `-tags` here.
 - **Set `name`.** Without it, the job name includes the arguments.
 - **The split is by package, not by time.** The action deals the packages of
   the plan to the shards in turn and does not know how long each takes.
@@ -277,8 +300,6 @@ jobs:
       shards: ${{ steps.gotia.outputs.shard-count }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

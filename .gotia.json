@@ -1,4 +1,4 @@
 {
   "full": [".github/workflows/", "/action.yml"],
-  "ignore": ["/README.md", "/LICENSE", "/.gitignore", "docs/"]
+  "ignore": ["/README.md", "/LICENSE", "/.gitignore", "docs/", "/testdata/action/"]
 }
