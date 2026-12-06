@@ -197,11 +197,76 @@ them.
 
 Outputs: `plan` (JSON plan path), `args` (argument lines path), `run`
 (`true` when any test runs), `full-suite`, and with `shards` above 0,
+`matrix` (a job matrix with the `go test` arguments of each shard),
 `candidates` (path), `shard-count` (at most one shard per package) and
 `shard-matrix` (such as `[0,1]`).
 
-To shard on Depot CI, plan in one job and pass the plan and candidates to a
-matrix. Every shard must split the same candidates file with the same total:
+### Shard with a job matrix
+
+With `shards` above 0, the `matrix` output is a job matrix for
+`strategy.matrix`. Each entry has the `go test` argument lines of one shard:
+
+```json
+{"include": [
+  {"shard": 0, "args": "example.com/shop/boot\n-run=^(TestFee|TestTotal)$ example.com/shop/fee"},
+  {"shard": 1, "args": "-run=^(TestRefund)$ example.com/shop/checkout"}
+]}
+```
+
+Plan in one job and give the output to the matrix of another. The matrix jobs
+need Go and a checkout, but neither gotia nor the plan:
+
+```yaml
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.gotia.outputs.run }}
+      matrix: ${{ steps.gotia.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - id: gotia
+        uses: ivanvanderbyl/gotia@<commit>
+        with:
+          shards: 4
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    name: Test shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: xargs -r -L1 go test <<< "$ARGS"
+        env:
+          ARGS: ${{ matrix.args }}
+```
+
+- **Keep the `if`.** When no test can observe the change, `include` is empty,
+  and GitHub Actions fails a job whose matrix has no entries.
+- **Set `name`.** Without it, the job name includes the arguments.
+- **The split is by package, not by time.** The action deals the packages of
+  the plan to the shards in turn and does not know how long each takes.
+- **A large entry loses its `-run` filters.** A job receives its entry in an
+  environment variable, which Linux limits to 128 KiB. A shard whose
+  arguments exceed 100 kB runs its packages in full, and the action warns.
+
+### Shard by timings on Depot CI
+
+To balance the shards by recorded timings, plan in one job and pass the plan
+and candidates to a matrix that splits them with `depot tests split`. Every
+shard must split the same candidates file with the same total:
 
 ```yaml
 jobs:

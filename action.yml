@@ -20,8 +20,8 @@ inputs:
   shards:
     description: >
       Most shards to split the plan across. 0 does not shard. Above 0, the
-      step writes the candidates file and the shard-count and shard-matrix
-      outputs.
+      step writes the candidates file and the shard-count, shard-matrix and
+      matrix outputs.
     default: '0'
   args:
     description: More flags for gotia plan, such as --tags=integration.
@@ -53,8 +53,16 @@ outputs:
     description: Number of shards to run, at most the shards input and at most one per package.
     value: ${{ steps.plan.outputs.shard-count }}
   shard-matrix:
-    description: JSON array of shard indexes, such as [0,1], for a matrix.
+    description: >
+      JSON array of shard indexes, such as [0,1], for a matrix whose jobs
+      split the candidates themselves, when shards is above 0.
     value: ${{ steps.plan.outputs.shard-matrix }}
+  matrix:
+    description: >
+      Job matrix as JSON, when shards is above 0: {"include":[{"shard":0,"args":"..."}]}.
+      The args of an entry are the go test argument lines of that shard, for
+      xargs -r -L1 go test. include is empty when run is "false".
+    value: ${{ steps.plan.outputs.matrix }}
 
 runs:
   using: composite
@@ -91,6 +99,7 @@ runs:
         SHARDS: ${{ inputs.shards }}
         ARGS: ${{ inputs.args }}
         CACHE_DIR: ${{ inputs.cache-dir }}
+        MATRIX_ENTRY_LIMIT: '100000'
       run: |
         out="$RUNNER_TEMP/gotia"
         gotia="$out/bin/gotia"
@@ -123,6 +132,28 @@ runs:
         } >> "$GITHUB_STEP_SUMMARY"
         [ "$status" -eq 0 ] || exit "$status"
 
+        n=0
+        : > "$out/matrix.jsonl"
+        if [ "$SHARDS" -gt 0 ]; then
+          n=$(grep -c . "$out/candidates.txt" || true)
+          [ "$n" -gt "$SHARDS" ] && n=$SHARDS
+          # Each entry of the matrix output has the go test argument lines
+          # of one shard, so a matrix job needs neither gotia nor the plan.
+          # The packages are dealt to the shards in turn.
+          for ((i = 0; i < n; i++)); do
+            awk -v i="$i" -v n="$n" '(NR - 1) % n == i' "$out/candidates.txt" > "$out/shard-$i.txt"
+            args=$("$gotia" shard --plan "$out/plan.json" --packages "$out/shard-$i.txt")
+            # A job receives its entry in an environment variable, which
+            # Linux limits to 128 KiB. Without the -run filters the shard
+            # runs more tests, never fewer.
+            if [ "$(printf %s "$args" | wc -c)" -gt "$MATRIX_ENTRY_LIMIT" ]; then
+              echo "::warning::Shard $i of the matrix is too large to pass to a job with its -run filters, so it runs its packages in full."
+              args=$(xargs -r -n 100 < "$out/shard-$i.txt")
+            fi
+            jq -cn --argjson shard "$i" --arg args "$args" '{shard: $shard, args: $args}' >> "$out/matrix.jsonl"
+          done
+        fi
+
         {
           echo "args=$out/args.txt"
           if [ -s "$out/args.txt" ]; then echo "run=true"; else echo "run=false"; fi
@@ -134,11 +165,10 @@ runs:
             echo "full-suite=true"
           fi
           if [ "$SHARDS" -gt 0 ]; then
-            n=$(grep -c . "$out/candidates.txt" || true)
-            [ "$n" -gt "$SHARDS" ] && n=$SHARDS
             echo "candidates=$out/candidates.txt"
             echo "shard-count=$n"
             echo "shard-matrix=$(jq -cn --argjson n "$n" '[range($n)]')"
+            echo "matrix=$(jq -cs '{include: .}' "$out/matrix.jsonl")"
           fi
         } >> "$GITHUB_OUTPUT"
 
