@@ -40,9 +40,12 @@ jobs:
         run: go test -race ./...
 
   # Runs the action in this repository on its own change, then every shard
-  # it plans, the way a matrix would.
+  # it plans, the way a matrix whose jobs split the candidates would.
   action:
     runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.gotia.outputs.run }}
+      matrix: ${{ steps.gotia.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,3 +75,26 @@ jobs:
             gotia shard --plan "$PLAN" --packages "$RUNNER_TEMP/shard-$i.txt" -- go test -json >> "$RUNNER_TEMP/test-output.json"
           done
           gotia audit --plan "$PLAN" "$RUNNER_TEMP/test-output.json"
+
+  # Runs the job matrix the action returns. These jobs have neither gotia
+  # nor the plan: each entry carries the go test arguments of its shard.
+  matrix:
+    needs: action
+    # A matrix without entries is an error, so skip the job when no test
+    # can observe the change.
+    if: needs.action.outputs.run == 'true'
+    name: matrix shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.action.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Run the shard
+        env:
+          ARGS: ${{ matrix.args }}
+        run: xargs -r -L1 go test <<< "$ARGS"
