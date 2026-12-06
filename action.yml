@@ -1,6 +1,9 @@
-name: gotia
+name: 'gotia: Go test impact analysis'
 description: Select the Go tests a change can affect, and optionally run them or split them across shards.
 author: Ivan Vanderbyl
+branding:
+  icon: filter
+  color: blue
 
 inputs:
   base:
