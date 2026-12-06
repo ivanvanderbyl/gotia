@@ -88,7 +88,7 @@ runs:
         fi
         out="$RUNNER_TEMP/gotia"
         mkdir -p "$out/bin"
-        # gotia needs Go 1.27 to build. actions/setup-go sets
+        # gotia needs Go 1.27 to build. actions/setup-go, from v6, sets
         # GOTOOLCHAIN=local, which stops an older Go from downloading it.
         GOTOOLCHAIN=auto GOFLAGS= go build -C "$GITHUB_ACTION_PATH" -o "$out/bin/gotia" ./cmd/gotia
         echo "$out/bin" >> "$GITHUB_PATH"

@@ -108,13 +108,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      # From v6, setup-go sets GOTOOLCHAIN=local, so that this Go cannot
+      # download the newer one that gotia needs.
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
           cache: true
       - name: Change a function
         working-directory: testdata/action
-        run: sed -i 's|amount / 100|amount / 50|' fee/fee.go
+        run: |
+          test "$GOTOOLCHAIN" = local
+          go version | grep -F go1.26
+          sed -i 's|amount / 100|amount / 50|' fee/fee.go
       - id: gotia
         uses: ./
         with:
