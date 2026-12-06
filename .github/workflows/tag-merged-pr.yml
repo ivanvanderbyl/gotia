@@ -1,0 +1,165 @@
+name: Tag merged PRs
+
+# Every pull request merged into main is released: the merge commit gets the
+# next patch tag, such as v0.1.3, and a GitHub release that lists its commits.
+# An open pull request shows the tag it would get in the job summary.
+#
+# To start a new minor version, push its first tag by hand, such as v0.2.0.
+# Later merges continue from the highest v0 tag. To start a new major
+# version, also change DEFAULT_BRANCH_MAJOR in
+# scripts/gh/determine_highest_version_prefix.py.
+#
+# A pull request from a fork is not tagged when it merges, because GitHub
+# gives its workflow run a read-only token. Tag that merge commit by hand.
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - closed
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  preview-pr-tag:
+    if: github.event.pull_request.merged != true
+    runs-on: ubuntu-latest
+    env:
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fetch tags
+        run: git fetch --tags --force
+
+      - name: Determine next version
+        id: next-version
+        run: python3 scripts/gh/determine_highest_version_prefix.py
+
+      - name: Publish tag preview summary
+        env:
+          NEXT_VERSION: ${{ steps.next-version.outputs.version }}
+        run: |
+          next_tag="v${NEXT_VERSION}"
+          {
+            echo "### Release Tag Preview"
+            echo
+            echo "If merged, this PR will be tagged as \`$next_tag\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  tag-merged-pr:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fetch tags
+        run: git fetch --tags --force
+
+      - name: Determine next version
+        id: next-version
+        run: python3 scripts/gh/determine_highest_version_prefix.py
+
+      - name: Tag merge commit
+        env:
+          NEXT_VERSION: ${{ steps.next-version.outputs.version }}
+        run: |
+          merge_sha="${{ github.event.pull_request.merge_commit_sha }}"
+          if [ -z "$merge_sha" ]; then
+            merge_sha="${{ github.sha }}"
+          fi
+
+          tag_name="v${NEXT_VERSION}"
+          echo "Preparing tag ${tag_name} for merge commit ${merge_sha}"
+
+          if git rev-parse "${tag_name}" >/dev/null 2>&1; then
+            echo "Tag ${tag_name} already exists locally; skipping creation."
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --tags origin "${tag_name}" >/dev/null 2>&1; then
+            echo "Tag ${tag_name} already exists on origin; skipping creation."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git tag "${tag_name}" "${merge_sha}"
+          git push origin "${tag_name}"
+
+      - name: Generate changelog
+        id: changelog
+        env:
+          NEXT_VERSION: ${{ steps.next-version.outputs.version }}
+        run: |
+          tag_name="v${NEXT_VERSION}"
+          major=$(echo "$tag_name" | sed -E 's/^v([0-9]+)\..*/\1/')
+
+          # Find the previous tag within the same major-version line
+          # (excluding the tag we just created for this release).
+          prev_tag=$(git tag --sort=-version:refname | grep -E "^v${major}\.[0-9]+\.[0-9]+$" | grep -v "^${tag_name}$" | head -1)
+
+          # Generate changelog
+          if [ -n "$prev_tag" ]; then
+            echo "Generating changelog from ${prev_tag} to ${tag_name}"
+            changelog=$(git log ${prev_tag}..${tag_name} --pretty=format:"- %s (%h)" --no-merges)
+          else
+            echo "No previous tag found in the v${major} line, using all commits"
+            changelog=$(git log ${tag_name} --pretty=format:"- %s (%h)" --no-merges)
+          fi
+
+          # Write changelog to file and output
+          echo "$changelog" > /tmp/changelog.txt
+          echo "changelog<<EOF" >> $GITHUB_OUTPUT
+          echo "$changelog" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_VERSION: ${{ steps.next-version.outputs.version }}
+          CHANGELOG: ${{ steps.changelog.outputs.changelog }}
+        run: |
+          tag_name="v${NEXT_VERSION}"
+
+          # Create release notes
+          cat << EOF > /tmp/release-notes.md
+          ## What's Changed
+
+          $CHANGELOG
+
+          **Full Changelog**: https://github.com/${{ github.repository }}/commits/${tag_name}
+          EOF
+
+          # Mark releases on maintenance branches (e.g. v1) as not "latest",
+          # so a v1.x.x patch release doesn't override the v2.x.x "Latest"
+          # badge on GitHub.
+          latest_flag="--latest"
+          if [[ "$BASE_REF" =~ ^v[0-9]+$ ]]; then
+            latest_flag="--latest=false"
+          fi
+
+          # Create the release
+          gh release create "${tag_name}" \
+            --title "${tag_name}" \
+            --notes-file /tmp/release-notes.md \
+            --repo ${{ github.repository }} \
+            $latest_flag
