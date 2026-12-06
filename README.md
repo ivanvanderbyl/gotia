@@ -27,6 +27,12 @@ gotia requires Go 1.27 or later.
 go install github.com/ivanvanderbyl/gotia/cmd/gotia@latest
 ```
 
+Every pull request merged into `main` is released with the next patch
+version, such as `v0.1.3`. The
+[releases](https://github.com/ivanvanderbyl/gotia/releases) list what each one
+changed. In CI, pin a release instead of `latest`. The examples in this README
+pin `v0.1.0`.
+
 ## Commands
 
 | Command | Purpose |
@@ -172,7 +178,7 @@ The action plans the tests for a change and, when you ask it to, runs them:
 - uses: actions/setup-go@v5
   with:
     go-version-file: go.mod
-- uses: ivanvanderbyl/gotia@<commit>
+- uses: ivanvanderbyl/gotia@v0.1.0
   with:
     test-flags: -race
 ```
@@ -184,7 +190,7 @@ plans, and you run the plan yourself:
 
 ```yaml
 - id: gotia
-  uses: ivanvanderbyl/gotia@<commit>
+  uses: ivanvanderbyl/gotia@v0.1.0
 - run: xargs -r -L1 go test < "${{ steps.gotia.outputs.args-file }}"
 ```
 
@@ -252,7 +258,7 @@ jobs:
         with:
           go-version-file: go.mod
       - id: gotia
-        uses: ivanvanderbyl/gotia@<commit>
+        uses: ivanvanderbyl/gotia@v0.1.0
         with:
           shards: 4
 
@@ -304,7 +310,7 @@ jobs:
         with:
           go-version-file: go.mod
       - id: gotia
-        uses: ivanvanderbyl/gotia@<commit>
+        uses: ivanvanderbyl/gotia@v0.1.0
         with:
           shards: 4
       - uses: actions/upload-artifact@v4
@@ -332,7 +338,7 @@ jobs:
           name: gotia-plan
           path: ${{ runner.temp }}/gotia
       - run: |
-          go install github.com/ivanvanderbyl/gotia/cmd/gotia@<commit>
+          go install github.com/ivanvanderbyl/gotia/cmd/gotia@v0.1.0
           go install gotest.tools/gotestsum@latest
       - run: |
           depot tests split --candidates-file "$RUNNER_TEMP/gotia/candidates.txt" \
