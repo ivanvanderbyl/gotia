@@ -603,3 +603,8 @@ through an interface. This selects more tests than necessary.
 On a repository with 410 test packages and 4 CPUs, a plan with an empty index
 took 15 to 28 seconds and 3 to 4 GB of memory. With the index cached, a plan
 took about 6 seconds and 450 MB.
+
+## Contributing
+
+Bug reports and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
