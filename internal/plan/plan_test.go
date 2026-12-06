@@ -646,6 +646,32 @@ func TestPlan(t *testing.T) {
 					t.Errorf("per-package=%v: running %q fails %v, the full suite fails %v", perPackage, p.Lines(perPackage), ran, failed)
 				}
 			}
+			// So must two shards that are given the candidates between them.
+			var candidates []string
+			if p.Full != nil {
+				out, err := exec.Command("go", "-C", head, "list", "./...").Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				candidates = strings.Fields(string(out))
+			}
+			for _, pkg := range p.Packages {
+				candidates = append(candidates, pkg.Package)
+			}
+			var shards [2][]string
+			for i, pkg := range candidates {
+				shards[i%2] = append(shards[i%2], pkg)
+			}
+			ran = nil
+			for _, shard := range shards {
+				for _, line := range p.Shard(shard).Lines(false) {
+					ran = append(ran, failures(t, head, strings.Fields(line)...)...)
+				}
+			}
+			slices.Sort(ran)
+			if !slices.Equal(ran, failed) {
+				t.Errorf("shards %q fail %v, the full suite fails %v", shards, ran, failed)
+			}
 		})
 	}
 }

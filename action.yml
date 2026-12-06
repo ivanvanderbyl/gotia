@@ -1,0 +1,150 @@
+name: gotia
+description: Select the Go tests a change can affect, optionally split across shards.
+author: Ivan Vanderbyl
+
+inputs:
+  base:
+    description: >
+      Git revision to compare with. The plan covers what changed since its
+      merge base with HEAD. Without one, the plan is the full suite.
+    default: ${{ github.event.pull_request.base.sha }}
+  packages:
+    description: Package patterns whose tests are candidates, separated by spaces.
+    default: ./...
+  working-directory:
+    description: Directory inside the checkout where the go command runs.
+    default: .
+  strict:
+    description: Fail the step when the analysis fails, instead of planning the full suite.
+    default: 'false'
+  shards:
+    description: >
+      Most shards to split the plan across. 0 does not shard. Above 0, the
+      step writes the candidates file and the shard-count and shard-matrix
+      outputs.
+    default: '0'
+  args:
+    description: More flags for gotia plan, such as --tags=integration.
+    default: ''
+  cache:
+    description: Restore and save the gotia index with actions/cache.
+    default: 'true'
+  cache-dir:
+    description: Directory of the gotia index.
+    default: ~/.cache/gotia
+
+outputs:
+  plan:
+    description: Path of the JSON plan, for gotia shard and gotia audit.
+    value: ${{ steps.plan.outputs.plan }}
+  args:
+    description: Path of the file of go test argument lines, for xargs -r -L1 go test.
+    value: ${{ steps.plan.outputs.args }}
+  candidates:
+    description: Path of the packages to split, one per line, when shards is above 0.
+    value: ${{ steps.plan.outputs.candidates }}
+  full-suite:
+    description: '"true" when every test must run.'
+    value: ${{ steps.plan.outputs.full-suite }}
+  run:
+    description: '"true" when the plan runs any test; "false" when no test can observe the change.'
+    value: ${{ steps.plan.outputs.run }}
+  shard-count:
+    description: Number of shards to run, at most the shards input and at most one per package.
+    value: ${{ steps.plan.outputs.shard-count }}
+  shard-matrix:
+    description: JSON array of shard indexes, such as [0,1], for a matrix.
+    value: ${{ steps.plan.outputs.shard-matrix }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build gotia
+      shell: bash
+      run: |
+        if ! command -v go >/dev/null; then
+          echo "::error::gotia needs Go 1.27 or later on PATH; add actions/setup-go before this step"
+          exit 1
+        fi
+        out="$RUNNER_TEMP/gotia"
+        mkdir -p "$out/bin"
+        GOFLAGS= go build -C "$GITHUB_ACTION_PATH" -o "$out/bin/gotia" ./cmd/gotia
+        echo "$out/bin" >> "$GITHUB_PATH"
+
+    - name: Restore gotia index
+      id: restore
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ inputs.cache-dir }}
+        key: gotia-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+        restore-keys: gotia-${{ runner.os }}-
+
+    - name: Plan
+      id: plan
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BASE: ${{ inputs.base }}
+        PACKAGES: ${{ inputs.packages }}
+        STRICT: ${{ inputs.strict }}
+        SHARDS: ${{ inputs.shards }}
+        ARGS: ${{ inputs.args }}
+        CACHE_DIR: ${{ inputs.cache-dir }}
+      run: |
+        out="$RUNNER_TEMP/gotia"
+        gotia="$out/bin/gotia"
+        rm -f "$out/plan.json" "$out/candidates.txt"
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+          echo "::warning::The checkout is shallow. If it does not reach the merge base with $BASE, the plan is the full suite. Check out with fetch-depth: 0."
+        fi
+        # gotia counts untracked files as changes, so leftovers of an
+        # earlier step make the plan larger.
+        untracked=$(git status --porcelain --untracked-files=all | grep '^??' | head -5 || true)
+        if [ -n "$untracked" ]; then
+          echo "::warning::Untracked files count as changes; plan before anything writes into the checkout: $(echo "$untracked" | cut -c4- | tr '\n' ' ')"
+        fi
+
+        flags=(--json "$out/plan.json" --cache-dir "${CACHE_DIR/#\~/$HOME}")
+        [ -n "$BASE" ] && flags+=(--base "$BASE")
+        [ "$STRICT" = true ] && flags+=(--strict)
+        [ "$SHARDS" -gt 0 ] && flags+=(--candidates "$out/candidates.txt")
+        read -ra extra <<< "$ARGS"
+        read -ra patterns <<< "$PACKAGES"
+
+        status=0
+        "$gotia" plan "${flags[@]}" "${extra[@]}" "${patterns[@]}" > "$out/args.txt" 2> "$out/summary.txt" || status=$?
+        cat "$out/summary.txt" >&2
+        {
+          echo '### gotia'
+          echo '```'
+          cat "$out/summary.txt"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        [ "$status" -eq 0 ] || exit "$status"
+
+        {
+          echo "args=$out/args.txt"
+          if [ -s "$out/args.txt" ]; then echo "run=true"; else echo "run=false"; fi
+          if [ -f "$out/plan.json" ]; then
+            echo "plan=$out/plan.json"
+            jq -r '"full-suite=\(.full_suite != null)"' "$out/plan.json"
+          else
+            # Without --candidates, a failed analysis writes no JSON plan.
+            echo "full-suite=true"
+          fi
+          if [ "$SHARDS" -gt 0 ]; then
+            n=$(grep -c . "$out/candidates.txt" || true)
+            [ "$n" -gt "$SHARDS" ] && n=$SHARDS
+            echo "candidates=$out/candidates.txt"
+            echo "shard-count=$n"
+            echo "shard-matrix=$(jq -cn --argjson n "$n" '[range($n)]')"
+          fi
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Save gotia index
+      if: inputs.cache == 'true' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ inputs.cache-dir }}
+        key: gotia-${{ runner.os }}-${{ hashFiles('**/go.sum') }}

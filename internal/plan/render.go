@@ -86,6 +86,37 @@ func (p *Plan) Lines(perPackage bool) []string {
 	return lines
 }
 
+// Shard returns the part of the plan that runs in the given packages, for
+// one shard of a split by package such as `depot tests split`. A package
+// of the plan runs in the shards it is given to, so shards that are given
+// every package of the plan between them run every test it selects.
+// Packages the plan does not select are left out. Of a full-suite plan,
+// every package given runs in full.
+func (p *Plan) Shard(pkgs []string) *Plan {
+	s := *p
+	s.Packages = []PackagePlan{}
+	seen := map[string]bool{}
+	if p.Full != nil {
+		s.Full = nil
+		for _, pkg := range pkgs {
+			if !seen[pkg] {
+				seen[pkg] = true
+				s.Packages = append(s.Packages, PackagePlan{Package: pkg, Whole: true, Reason: p.Full.Reason})
+			}
+		}
+		return &s
+	}
+	for _, pkg := range pkgs {
+		seen[pkg] = true
+	}
+	for _, pp := range p.Packages {
+		if seen[pp.Package] {
+			s.Packages = append(s.Packages, pp)
+		}
+	}
+	return &s
+}
+
 // RunPattern builds a -run value that matches exactly the named tests,
 // where a name is "Test" or "Test/Sub". The testing package splits the
 // value on "|" outside brackets into alternatives, and each alternative on
