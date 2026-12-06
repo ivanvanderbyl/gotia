@@ -1,13 +1,18 @@
 # gotia
 
-gotia reads a change to a Go repository and prints the `go test` arguments
-that run only the tests the change can affect. It selects single test
-functions and single [testify](https://github.com/stretchr/testify) suite
-methods, not only packages.
+gotia reads a change to a Go repository and runs only the tests the change
+can affect. It selects single test functions and single
+[testify](https://github.com/stretchr/testify) suite methods, not only
+packages.
 
 ```bash
-gotia plan --base origin/main | xargs -r -L1 go test
+gotia test --base origin/main
 ```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.png">
+  <img src="docs/how-it-works-light.png" width="840" alt="A one-line change in the function Fee. gotia finds the changed function, follows what calls it (Total, then Refund), and runs only the three tests that reach it: TestFee, TestTotal and TestCheckoutSuite/TestRefund. Every other test is skipped.">
+</picture>
 
 gotia is built for pull request checks in CI. Its rule is that running too
 many tests is acceptable and running too few is not. It leaves a test out only
@@ -26,7 +31,8 @@ go install github.com/ivanvanderbyl/gotia/cmd/gotia@latest
 
 | Command | Purpose |
 |---|---|
-| `gotia plan` | Print the `go test` arguments for the tests a change can affect. |
+| `gotia test` | Run the tests a change can affect. |
+| `gotia plan` | Print the `go test` arguments for those tests, and run nothing. |
 | `gotia shard` | Print or run the part of a plan that falls in one shard's packages. |
 | `gotia audit` | Compare a plan with a run of every test, and list failures the plan leaves out. |
 | `gotia verify` | Check the analysis of a repository against what its tests execute. |
@@ -34,12 +40,43 @@ go install github.com/ivanvanderbyl/gotia/cmd/gotia@latest
 
 Run `gotia <command> -h` for the flags of a command.
 
+## Run the affected tests with `gotia test`
+
+`gotia test` plans the change and then runs `go test` for the plan. It takes
+the flags and package patterns of `gotia plan`, which the next section
+describes. Flags after `--` go to `go test`:
+
+```bash
+gotia test --base origin/main -- -race -count=1
+```
+
+A plan often needs more than one `go test` invocation, because `go test`
+applies one `-run` filter to all the packages it is given. `gotia test` runs
+the invocations one after another.
+
+- Every invocation runs, even when an earlier one fails. The exit status is 1
+  if one failed.
+- When no test can observe the change, nothing runs and the exit status is 0.
+- If gotia cannot analyse the change, the full suite runs. With `--strict`,
+  nothing runs and the exit status is 1.
+- `--tags` applies to the analysis and to `go test`. `-run` and `-tags` are
+  not accepted after `--`.
+- A `go test` flag that names one output file, such as `-coverprofile`, keeps
+  only the output of the last invocation.
+
 ## Select tests with `gotia plan`
 
 `gotia plan` compares the working tree with a base revision. By default the
 comparison starts at the merge base of `--base` and `HEAD`, which is what a
 pull request changes. The checkout must contain that merge base, so a shallow
 CI checkout needs enough history to reach it.
+
+`gotia plan` prints the plan and runs nothing. Use it to save the plan, to
+split it across shards, or to run the invocations yourself:
+
+```bash
+gotia plan --base origin/main | xargs -r -L1 go test
+```
 
 Each line of standard output is the argument list of one `go test`
 invocation:
@@ -83,11 +120,10 @@ changed declaration: `tests`, `start-up` or `none`.
 ### Use in CI
 
 ```bash
-gotia plan --base "origin/$BASE_BRANCH" --json gotia-plan.json > gotia-args.txt
-xargs -r -L1 go test < gotia-args.txt
+gotia test --base "origin/$BASE_BRANCH" --json gotia-plan.json
 ```
 
-`xargs` exits with a non-zero status when a `go test` invocation fails.
+The command exits with a non-zero status when a `go test` invocation fails.
 
 gotia keeps an index in a `gotia` directory inside the Go build cache. Restore
 the Go build cache between CI runs to keep the index. Use `--cache-dir` to
