@@ -3,12 +3,14 @@
 package plan
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -48,22 +50,30 @@ func LoadConfig(file string) (*Config, error) {
 	if err := json.Unmarshal(data, &c, json.RejectUnknownMembers(true)); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
+	if err := c.check(); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	return &c, nil
+}
+
+// check reports the first rule that LoadConfig would refuse.
+func (c *Config) check() error {
 	for _, pat := range slices.Concat(c.Full, c.Ignore) {
 		if err := checkPattern(pat); err != nil {
-			return nil, fmt.Errorf("%s: %w", file, err)
+			return err
 		}
 	}
 	for _, m := range c.Map {
 		if len(m.Paths) == 0 || len(m.Packages) == 0 {
-			return nil, fmt.Errorf("%s: a map rule needs paths and packages", file)
+			return errors.New("a map rule needs paths and packages")
 		}
 		for _, pat := range m.Paths {
 			if err := checkPattern(pat); err != nil {
-				return nil, fmt.Errorf("%s: %w", file, err)
+				return err
 			}
 		}
 	}
-	return &c, nil
+	return nil
 }
 
 func checkPattern(pat string) error {
@@ -142,4 +152,129 @@ func (c *Config) mapped(file string) []string {
 		}
 	}
 	return out
+}
+
+// PatternFor turns an argument of 'gotia config' into a pattern.
+//
+// An argument with *, ? or [ is a pattern already and is kept as written.
+// Any other argument names a file or a directory, relative to dir, and
+// becomes the pattern that matches only it: its path relative to root, with
+// a trailing slash for a directory and a leading slash for a name at the
+// root. Without that slash the name would match in every directory, and an
+// ignore rule would then cover files the caller did not name.
+func PatternFor(root, dir, arg string) (string, error) {
+	if arg == "" {
+		return "", errors.New("empty pattern")
+	}
+	file := arg
+	if !filepath.IsAbs(file) {
+		file = filepath.Join(dir, file)
+	}
+	// A symbolic link to a directory is a file to git, so it is not
+	// followed here either.
+	info, statErr := os.Lstat(file)
+	if strings.ContainsAny(arg, "*?[") {
+		if statErr == nil {
+			return "", fmt.Errorf("%q names a file, but *, ? and [ in a pattern do not match themselves; add a pattern that escapes them with a backslash to the config by hand", arg)
+		}
+		return arg, checkPattern(arg)
+	}
+	rel, err := filepath.Rel(root, file)
+	if err != nil {
+		return "", err
+	}
+	rel = filepath.ToSlash(rel)
+	switch {
+	case rel == ".":
+		return "", fmt.Errorf("%q is the root of the repository", arg)
+	case rel == ".." || strings.HasPrefix(rel, "../"):
+		return "", fmt.Errorf("%q is outside the repository at %s", arg, root)
+	case statErr == nil && info.IsDir(), os.IsPathSeparator(arg[len(arg)-1]):
+		return rel + "/", nil
+	case !strings.Contains(rel, "/"):
+		return "/" + rel, nil
+	}
+	return rel, nil
+}
+
+// A pattern has one meaning. Each of AddFull, AddIgnore and AddMap takes the
+// pattern out of the other kinds of rule first, because the kinds are
+// checked in a fixed order and the earlier one would hide the new rule.
+
+// AddFull makes a change to a matching file select the full suite.
+func (c *Config) AddFull(pat string) {
+	c.drop(pat, false, true, true)
+	if !slices.Contains(c.Full, pat) {
+		c.Full = append(c.Full, pat)
+	}
+}
+
+// AddIgnore says that no test reads a matching file.
+func (c *Config) AddIgnore(pat string) {
+	c.drop(pat, true, false, true)
+	if !slices.Contains(c.Ignore, pat) {
+		c.Ignore = append(c.Ignore, pat)
+	}
+}
+
+// AddMap says that the tests of the packages read a matching file. The
+// pattern joins the rule that names the same packages, if there is one, and
+// stays in the rules for other packages.
+func (c *Config) AddMap(pat string, packages []string) {
+	c.drop(pat, true, true, false)
+	want := slices.Sorted(slices.Values(packages))
+	for i, m := range c.Map {
+		if slices.Equal(slices.Sorted(slices.Values(m.Packages)), want) {
+			if !slices.Contains(m.Paths, pat) {
+				c.Map[i].Paths = append(m.Paths, pat)
+			}
+			return
+		}
+	}
+	c.Map = append(c.Map, MapRule{Paths: []string{pat}, Packages: packages})
+}
+
+// Remove takes a pattern out of every rule.
+func (c *Config) Remove(pat string) {
+	c.drop(pat, true, true, true)
+}
+
+// drop takes a pattern out of the chosen kinds of rule. A map rule left
+// without paths goes too, because LoadConfig refuses one.
+func (c *Config) drop(pat string, full, ignore, mapped bool) {
+	without := func(pats []string) []string {
+		pats = slices.DeleteFunc(pats, func(p string) bool { return p == pat })
+		if len(pats) == 0 {
+			// An empty list is left out of the file.
+			return nil
+		}
+		return pats
+	}
+	if full {
+		c.Full = without(c.Full)
+	}
+	if ignore {
+		c.Ignore = without(c.Ignore)
+	}
+	if mapped {
+		for i := range c.Map {
+			c.Map[i].Paths = without(c.Map[i].Paths)
+		}
+		c.Map = slices.DeleteFunc(c.Map, func(m MapRule) bool { return len(m.Paths) == 0 })
+		if len(c.Map) == 0 {
+			c.Map = nil
+		}
+	}
+}
+
+// Write writes the config to a file that LoadConfig can read.
+func (c *Config) Write(file string) error {
+	if err := c.check(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(c, jsontext.WithIndent("  "))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(file, append(data, '\n'), 0o644)
 }

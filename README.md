@@ -43,6 +43,7 @@ pin `v0.1.0`.
 | `gotia audit` | Compare a plan with a run of every test, and list failures the plan leaves out. |
 | `gotia verify` | Check the analysis of a repository against what its tests execute. |
 | `gotia explain` | Report which branches and conditions of one function the tests exercise. |
+| `gotia config` | Add rules to `.gotia.json` and remove them. |
 
 Run `gotia <command> -h` for the flags of a command.
 
@@ -414,6 +415,43 @@ A Go file that is compiled into the build is always analysed. An `ignore`
 rule does not hide it, and a `map` rule adds to the tests that the analysis
 selects.
 
+### Edit the config with `gotia config`
+
+`gotia config` adds rules and removes them, so that you do not have to write
+the patterns by hand:
+
+```bash
+gotia config ignore docs/ README.md
+gotia config full .github/workflows/test.yml
+gotia config map --packages example.com/shop/internal/testdb migrations/
+gotia config remove docs/
+gotia config list
+```
+
+Each command prints the rules that it removed and the rules that it added:
+
+```console
+$ gotia config ignore docs/ README.md
++ ignore  docs/
++ ignore  /README.md
+```
+
+- A path is relative to the current directory. gotia writes the pattern that
+  matches only that file or directory, so `README.md` at the root becomes
+  `/README.md`.
+- An argument with `*`, `?` or `[` is a pattern, relative to the root of the
+  repository. Quote it so that the shell does not expand it, as in
+  `gotia config ignore '**/*.md'`.
+- A pattern has one meaning. `gotia config ignore docs/` also removes `docs/`
+  from the `full` and `map` rules. A pattern can be mapped to more than one
+  set of packages.
+- Flags go after the verb, as in `gotia config ignore -C docs guide/`.
+  `--config` names another file.
+
+gotia writes the file with one pattern per line. A change to `.gotia.json`
+selects the full suite, so the pull request that edits the config runs every
+test.
+
 ## Try selection beside the full suite with `gotia audit`
 
 Before selection decides a build, run it beside the full suite and compare:
@@ -491,8 +529,8 @@ for _, line := range plan.Lines(false) {
 }
 ```
 
-`gotia.Verify`, `gotia.Explain` and `gotia.Audit` are the library forms of
-the other commands.
+`gotia.Verify`, `gotia.Explain`, `gotia.Audit` and `gotia.OpenConfig` are the
+library forms of the other commands.
 
 ## Limits
 
