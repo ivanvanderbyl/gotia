@@ -549,7 +549,8 @@ func TestPlan(t *testing.T) {
 				set("fee/CLAUDE.md", "Notes for coding agents.\n"),
 				set("AGENTS.md", "Notes for coding agents.\n"),
 				set(".agents/skills/review/SKILL.md", "How to review.\n"),
-				set(".gotia.json", "{}\n")),
+				set(".gotia.json", "{}\n"),
+				set(".gitattributes", "* text=auto\n")),
 			want: selection{},
 		},
 		{

@@ -408,7 +408,7 @@ every package on the chain is linked into the binary of that test.
 | A package added to or removed from the dependencies of a test binary, when the package runs code at start-up | Every test of that binary. |
 | The `go`, `toolchain`, `godebug` or `module` directive of `go.mod`, or `go.work` | The full suite. |
 | A file outside every package directory that no rule covers | The full suite. |
-| `.gotia.json`, `AGENTS.md`, `CLAUDE.md` or a file under `.agents/` | No tests, unless a `full` or `map` rule matches the file. |
+| `.gotia.json`, `.gitattributes`, `AGENTS.md`, `CLAUDE.md` or a file under `.agents/` | No tests, unless a `full` or `map` rule matches the file. |
 
 A test that parses Go files, loads packages, runs the `go` command or `git`,
 or names a `.go` file in a test file is taken to read Go source from disk. It
@@ -451,16 +451,21 @@ Patterns are relative to the root of the repository:
 gotia ignores these files without a rule:
 
 - `.gotia.json` at the root of the repository.
+- `.gitattributes` in any directory.
 - `AGENTS.md` and `CLAUDE.md` in any directory, and every file under
   `.agents/` at the root. They hold guidance for coding agents.
 - Files that git ignores. gotia takes the changed files from git, and git
   does not list an ignored file. A tracked file is part of the change even
   when a `.gitignore` pattern matches it.
 
-A `full` or `map` rule that matches a file of the first two kinds takes
-precedence, so add one if your tests read such a file. Because a change to
-`.gotia.json` selects no tests, a pull request that adds an `ignore` rule and
-also changes a file the rule matches runs no tests for that file.
+A `full` or `map` rule that matches a file of the first three kinds takes
+precedence, so add one if your tests read such a file. For example, add a
+rule if `.gitattributes` changes the content that git checks out for files
+that your tests read.
+
+Because a change to `.gotia.json` selects no tests, a pull request that adds
+an `ignore` rule and also changes a file the rule matches runs no tests for
+that file.
 
 A Go file that is compiled into the build is always analysed. An `ignore`
 rule does not hide it, and a `map` rule adds to the tests that the analysis
