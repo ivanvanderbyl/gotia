@@ -1,7 +1,7 @@
 //go:build go1.27
 
-// Command gotia prints the `go test` arguments that run the tests a change
-// can affect.
+// Command gotia runs the tests a change can affect, or prints the `go test`
+// arguments that run them.
 package main
 
 import (
@@ -24,6 +24,16 @@ import (
 )
 
 const usage = `Usage:
+  gotia test [flags] [packages] [-- go test flags]
+
+    Runs the tests the change can affect: plans the change as 'gotia plan'
+    does and with the same flags, then runs 'go test' once for each line of
+    the plan. Runs nothing when no test can observe the change. Exits with
+    status 1 if a 'go test' invocation fails.
+
+      gotia test --base origin/main
+      gotia test --base origin/main -- -race -count=1
+
   gotia plan [flags] [packages]
 
     Prints one line of 'go test' arguments per invocation needed to run the
@@ -77,6 +87,8 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case "test":
+		os.Exit(runTest(os.Args[2:]))
 	case "plan":
 		os.Exit(runPlan(os.Args[2:]))
 	case "shard":
@@ -95,8 +107,65 @@ func main() {
 	}
 }
 
-func runPlan(args []string) (status int) {
-	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+func runPlan(args []string) int {
+	p, status := planLines("plan", args)
+	if p == nil {
+		return status
+	}
+	// Nothing is written to standard output until the plan is complete, so
+	// a reader never sees part of one.
+	for _, line := range p.lines {
+		fmt.Println(line)
+	}
+	return 0
+}
+
+func runTest(args []string) int {
+	var testFlags []string
+	if i := slices.Index(args, "--"); i >= 0 {
+		args, testFlags = args[:i], args[i+1:]
+	}
+	for _, arg := range testFlags {
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		switch name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "="); name {
+		case "run":
+			// The plan's own -run would replace it on some invocations and
+			// not on others.
+			fmt.Fprintln(os.Stderr, "gotia: -run cannot follow --: the plan chooses the tests of every invocation")
+			return 2
+		case "tags":
+			fmt.Fprintln(os.Stderr, "gotia: pass --tags before --, so that the analysis and go test use the same build tags")
+			return 2
+		}
+	}
+	p, status := planLines("test", args)
+	if p == nil {
+		return status
+	}
+	command := slices.Concat([]string{"go", "test"}, p.buildFlags, testFlags)
+	status, err := runLines(command, p.lines, p.dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gotia: test: %v\n", err)
+		return 2
+	}
+	return status
+}
+
+// planned is what the plan and test commands work out before one prints
+// and the other runs.
+type planned struct {
+	lines      []string // the go test arguments of each invocation
+	dir        string   // where the go command runs
+	buildFlags []string
+}
+
+// planLines parses the flags that the plan and test commands share and
+// plans the change. It returns nil and the exit status when there is
+// nothing for the command to print or run.
+func planLines(name string, args []string) (p *planned, status int) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	dir := fs.String("C", ".", "directory inside the checkout; the go command runs there")
 	base := fs.String("base", "", "git revision to compare the working tree with")
 	exact := fs.Bool("exact-base", false, "compare with --base itself instead of its merge base with HEAD")
@@ -112,7 +181,7 @@ func runPlan(args []string) (status int) {
 	strict := fs.Bool("strict", false, "exit with status 1 when the analysis fails, instead of selecting the full suite")
 	quiet := fs.Bool("q", false, "do not print the summary to standard error")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return nil, 2
 	}
 	var buildFlags []string
 	if *tags != "" {
@@ -126,17 +195,19 @@ func runPlan(args []string) (status int) {
 		// The patterns are printed as the full-suite plan, so a flag that
 		// ended up among them must not reach go test.
 		if strings.HasPrefix(pat, "-") {
-			fmt.Fprintf(os.Stderr, "gotia: %q is not a package pattern; flags go before the patterns\n", pat)
-			return 2
+			hint := "flags go before the patterns"
+			if name == "test" {
+				hint += ", and go test flags after --"
+			}
+			fmt.Fprintf(os.Stderr, "gotia: %q is not a package pattern; %s\n", pat, hint)
+			return nil, 2
 		}
 	}
 
-	// Nothing is written to standard output until the plan is complete, so
-	// a reader never sees part of one.
-	fail := func(err any) int {
+	fail := func(err any) (*planned, int) {
 		fmt.Fprintf(os.Stderr, "gotia: analysis failed: %v\n", err)
 		if *strict {
-			return 1
+			return nil, 1
 		}
 		fmt.Fprintln(os.Stderr, "gotia: full suite")
 		if *candidates != "" {
@@ -146,15 +217,14 @@ func runPlan(args []string) (status int) {
 				Packages: []gotia.PackagePlan{}, Files: []gotia.FileChange{}, Changed: []gotia.ChangedDecl{}}
 			if err := writeShardFiles(full, *jsonOut, *candidates, *dir, buildFlags); err != nil {
 				fmt.Fprintf(os.Stderr, "gotia: %v\n", err)
-				return 1
+				return nil, 1
 			}
 		}
-		fmt.Println(strings.Join(patterns, " "))
-		return 0
+		return &planned{[]string{strings.Join(patterns, " ")}, *dir, buildFlags}, 0
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			status = fail(fmt.Sprintf("internal error: %v", r))
+			p, status = fail(fmt.Sprintf("internal error: %v", r))
 		}
 	}()
 
@@ -170,10 +240,7 @@ func runPlan(args []string) (status int) {
 	if !*quiet {
 		plan.Summary(os.Stderr)
 	}
-	for _, line := range plan.Lines(*perPackage) {
-		fmt.Println(line)
-	}
-	return 0
+	return &planned{plan.Lines(*perPackage), *dir, buildFlags}, 0
 }
 
 // writeShardFiles writes the JSON plan and the candidates file of a plan,
@@ -268,20 +335,32 @@ func runShard(args []string) int {
 		}
 		return 0
 	}
-	// Every invocation runs even when one fails, so the shard reports all
-	// its failures.
-	status := 0
+	status, err := runLines(fs.Args(), lines, "")
+	if err != nil {
+		return fail(err)
+	}
+	return status
+}
+
+// runLines runs the command once for each line, with the arguments of the
+// line added, in dir or in the current directory when dir is empty. Every
+// invocation runs even when one fails, so the run reports all its failures.
+// The status is 1 when an invocation failed. The error is set when an
+// invocation could not start or was stopped by a signal, and no later one
+// runs.
+func runLines(command, lines []string, dir string) (status int, err error) {
 	for _, line := range lines {
-		cmd := exec.Command(fs.Arg(0), slices.Concat(fs.Args()[1:], strings.Fields(line))...)
+		cmd := exec.Command(command[0], slices.Concat(command[1:], strings.Fields(line))...)
+		cmd.Dir = dir
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, os.Stdout, os.Stderr
 		if err := cmd.Run(); err != nil {
 			if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() < 0 {
-				return fail(err)
+				return 0, err
 			}
 			status = 1
 		}
 	}
-	return status
+	return status, nil
 }
 
 func runVerify(args []string) int {
