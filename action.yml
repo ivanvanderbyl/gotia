@@ -1,5 +1,5 @@
 name: gotia
-description: Select the Go tests a change can affect, optionally split across shards.
+description: Select the Go tests a change can affect, and optionally run them or split them across shards.
 author: Ivan Vanderbyl
 
 inputs:
@@ -23,8 +23,20 @@ inputs:
       step writes the candidates file and the shard-count, shard-matrix and
       matrix outputs.
     default: '0'
-  args:
-    description: More flags for gotia plan, such as --tags=integration.
+  tags:
+    description: Build tags, as for go test -tags. The plan and the tests the action runs use them.
+    default: ''
+  plan-flags:
+    description: More flags for gotia plan, such as --per-package, separated by spaces.
+    default: ''
+  test:
+    description: Run the tests of the plan with go test after planning.
+    default: 'false'
+  test-flags:
+    description: >
+      Flags for go test, such as -race, separated by spaces. Setting them
+      also runs the tests. The plan sets -run and the tags input sets -tags,
+      so neither is allowed here.
     default: ''
   cache:
     description: Restore and save the gotia index with actions/cache.
@@ -37,9 +49,9 @@ outputs:
   plan:
     description: Path of the JSON plan, for gotia shard and gotia audit.
     value: ${{ steps.plan.outputs.plan }}
-  args:
+  args-file:
     description: Path of the file of go test argument lines, for xargs -r -L1 go test.
-    value: ${{ steps.plan.outputs.args }}
+    value: ${{ steps.plan.outputs.args-file }}
   candidates:
     description: Path of the packages to split, one per line, when shards is above 0.
     value: ${{ steps.plan.outputs.candidates }}
@@ -71,12 +83,14 @@ runs:
       shell: bash
       run: |
         if ! command -v go >/dev/null; then
-          echo "::error::gotia needs Go 1.27 or later on PATH; add actions/setup-go before this step"
+          echo "::error::gotia needs Go on PATH; add actions/setup-go before this step"
           exit 1
         fi
         out="$RUNNER_TEMP/gotia"
         mkdir -p "$out/bin"
-        GOFLAGS= go build -C "$GITHUB_ACTION_PATH" -o "$out/bin/gotia" ./cmd/gotia
+        # gotia needs Go 1.27 to build. actions/setup-go sets
+        # GOTOOLCHAIN=local, which stops an older Go from downloading it.
+        GOTOOLCHAIN=auto GOFLAGS= go build -C "$GITHUB_ACTION_PATH" -o "$out/bin/gotia" ./cmd/gotia
         echo "$out/bin" >> "$GITHUB_PATH"
 
     - name: Restore gotia index
@@ -97,15 +111,55 @@ runs:
         PACKAGES: ${{ inputs.packages }}
         STRICT: ${{ inputs.strict }}
         SHARDS: ${{ inputs.shards }}
-        ARGS: ${{ inputs.args }}
+        TAGS: ${{ inputs.tags }}
+        PLAN_FLAGS: ${{ inputs.plan-flags }}
+        TEST_FLAGS: ${{ inputs.test-flags }}
         CACHE_DIR: ${{ inputs.cache-dir }}
         MATRIX_ENTRY_LIMIT: '100000'
       run: |
         out="$RUNNER_TEMP/gotia"
         gotia="$out/bin/gotia"
         rm -f "$out/plan.json" "$out/candidates.txt"
-        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-          echo "::warning::The checkout is shallow. If it does not reach the merge base with $BASE, the plan is the full suite. Check out with fetch-depth: 0."
+
+        read -ra extra <<< "$PLAN_FLAGS"
+        read -ra patterns <<< "$PACKAGES"
+        read -ra test_flags <<< "$TEST_FLAGS"
+        for flag in "${extra[@]}"; do
+          case "$flag" in
+            -tags | -tags=* | --tags | --tags=*)
+              echo "::error::Set build tags with the tags input, not plan-flags, so that go test uses them too."
+              exit 2
+              ;;
+          esac
+        done
+        for flag in "${test_flags[@]}"; do
+          case "$flag" in
+            -run | -run=* | --run | --run=* | -test.run | -test.run=*)
+              echo "::error::test-flags must not set -run: the plan sets it for each go test invocation."
+              exit 2
+              ;;
+            -tags | -tags=* | --tags | --tags=*)
+              echo "::error::Set build tags with the tags input, not test-flags, so that the plan uses them too."
+              exit 2
+              ;;
+          esac
+        done
+
+        # A default checkout has one commit. Fetch more history, a little at
+        # a time, until it reaches the merge base that gotia compares with.
+        if [ -n "$BASE" ] && [ "$(git rev-parse --is-shallow-repository)" = true ] &&
+          ! git merge-base "$BASE" HEAD > /dev/null 2>&1; then
+          head=$(git rev-parse HEAD)
+          # A base such as origin/main does not resolve in a checkout of one
+          # commit. Fetching the branch creates it.
+          base=$(git rev-parse --verify --quiet "$BASE^{commit}" || echo "${BASE#origin/}")
+          for depth in 2 10 50 250 1000; do
+            git fetch --quiet --no-tags --depth="$depth" origin "$head" "$base" || break
+            if git merge-base "$BASE" HEAD > /dev/null 2>&1; then break; fi
+          done
+          if ! git merge-base "$BASE" HEAD > /dev/null 2>&1; then
+            echo "::warning::The checkout does not reach the merge base with $BASE, and the action could not fetch it within 1000 commits of history. Check out with fetch-depth: 0."
+          fi
         fi
         # gotia counts untracked files as changes, so leftovers of an
         # earlier step make the plan larger.
@@ -117,9 +171,8 @@ runs:
         flags=(--json "$out/plan.json" --cache-dir "${CACHE_DIR/#\~/$HOME}")
         [ -n "$BASE" ] && flags+=(--base "$BASE")
         [ "$STRICT" = true ] && flags+=(--strict)
+        [ -n "$TAGS" ] && flags+=("--tags=$TAGS")
         [ "$SHARDS" -gt 0 ] && flags+=(--candidates "$out/candidates.txt")
-        read -ra extra <<< "$ARGS"
-        read -ra patterns <<< "$PACKAGES"
 
         status=0
         "$gotia" plan "${flags[@]}" "${extra[@]}" "${patterns[@]}" > "$out/args.txt" 2> "$out/summary.txt" || status=$?
@@ -155,7 +208,7 @@ runs:
         fi
 
         {
-          echo "args=$out/args.txt"
+          echo "args-file=$out/args.txt"
           if [ -s "$out/args.txt" ]; then echo "run=true"; else echo "run=false"; fi
           if [ -f "$out/plan.json" ]; then
             echo "plan=$out/plan.json"
@@ -178,3 +231,27 @@ runs:
       with:
         path: ${{ inputs.cache-dir }}
         key: gotia-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+
+    - name: Test
+      if: inputs.test == 'true' || inputs.test-flags != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TAGS: ${{ inputs.tags }}
+        TEST_FLAGS: ${{ inputs.test-flags }}
+        ARGS_FILE: ${{ steps.plan.outputs.args-file }}
+      run: |
+        if [ ! -s "$ARGS_FILE" ]; then
+          echo "gotia: no test can observe this change, so no test runs"
+          exit 0
+        fi
+        read -ra flags <<< "$TEST_FLAGS"
+        [ -n "$TAGS" ] && flags+=("-tags=$TAGS")
+        # Every invocation runs even when one fails, so the step reports
+        # all the failures.
+        status=0
+        while IFS= read -r line; do
+          read -ra args <<< "$line"
+          go test "${flags[@]}" "${args[@]}" < /dev/null || status=1
+        done < "$ARGS_FILE"
+        exit "$status"

@@ -40,7 +40,8 @@ jobs:
         run: go test -race ./...
 
   # Runs the action in this repository on its own change, then every shard
-  # it plans, the way a matrix whose jobs split the candidates would.
+  # it plans, the way a matrix whose jobs split the candidates would. The
+  # checkout has one commit, so the action fetches the history it needs.
   action:
     runs-on: ubuntu-latest
     outputs:
@@ -48,8 +49,6 @@ jobs:
       matrix: ${{ steps.gotia.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
@@ -65,7 +64,10 @@ jobs:
           TOTAL: ${{ steps.gotia.outputs.shard-count }}
           PLAN: ${{ steps.gotia.outputs.plan }}
           CANDIDATES: ${{ steps.gotia.outputs.candidates }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          # The action fetched the history up to the merge base.
+          git merge-base "$BASE" HEAD
           echo "full suite: ${{ steps.gotia.outputs.full-suite }}, shards: $MATRIX"
           : > "$RUNNER_TEMP/test-output.json"
           # Round robin stands in for depot tests split.
@@ -98,3 +100,30 @@ jobs:
         env:
           ARGS: ${{ matrix.args }}
         run: xargs -r -L1 go test <<< "$ARGS"
+
+  # Runs the action the way the shortest example in the README does: a
+  # default checkout, a Go older than gotia needs, and the tests run by the
+  # action. testdata/action is a module of its own.
+  action-defaults:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - name: Change a function
+        working-directory: testdata/action
+        run: sed -i 's|amount / 100|amount / 50|' fee/fee.go
+      - id: gotia
+        uses: ./
+        with:
+          base: ${{ github.sha }}
+          working-directory: testdata/action
+          test-flags: -count=1 -v
+      - name: Check the plan
+        env:
+          ARGS_FILE: ${{ steps.gotia.outputs.args-file }}
+        run: |
+          cat "$ARGS_FILE"
+          test "$(cat "$ARGS_FILE")" = '-run=^(TestFee)$ example.com/shop/fee'
