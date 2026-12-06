@@ -9,6 +9,11 @@ packages.
 gotia test --base origin/main
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.png">
+  <img src="docs/how-it-works-light.png" width="840" alt="A one-line change in the function Fee. gotia finds the changed function, follows what calls it (Total, then Refund), and runs only the three tests that reach it: TestFee, TestTotal and TestCheckoutSuite/TestRefund. Every other test is skipped.">
+</picture>
+
 gotia is built for pull request checks in CI. Its rule is that running too
 many tests is acceptable and running too few is not. It leaves a test out only
 when it can show that the change does not reach it. When it cannot read
