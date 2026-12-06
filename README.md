@@ -1,7 +1,7 @@
 # gotia
 
-gotia reads a change to a Go repository and runs only the tests the change
-can affect. It selects single test functions and single
+gotia runs only the Go tests that a pull request can affect, so you stop
+paying CI runners to run the rest. It selects single test functions and single
 [testify](https://github.com/stretchr/testify) suite methods, not only
 packages.
 
@@ -9,19 +9,56 @@ packages.
 gotia test --base origin/main
 ```
 
+In GitHub Actions, after `actions/checkout` and `actions/setup-go`:
+
+```yaml
+- uses: ivanvanderbyl/gotia@v0.1.0
+  with:
+    test: true
+```
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.png">
   <img src="docs/how-it-works-light.png" width="840" alt="A one-line change in the function Fee. gotia finds the changed function, follows what calls it (Total, then Refund), and runs only the three tests that reach it: TestFee, TestTotal and TestCheckoutSuite/TestRefund. Every other test is skipped.">
 </picture>
 
-gotia is built for pull request checks in CI. Its rule is that running too
-many tests is acceptable and running too few is not. It leaves a test out only
-when it can show that the change does not reach it. When it cannot read
-something, it selects more tests, up to the full suite.
+## Why gotia
 
-gotia requires Go 1.27 or later.
+A CI runner costs money for every minute that it is busy. GitHub Actions and
+Depot both charge for runner time, and a pull request that changes one
+function still runs every test in the repository.
+
+Coding agents make the suite grow faster. They write tests far faster than
+people do, so the number of tests, and the runner time that each pull request
+uses, rises faster than it used to.
+
+gotia reduces the runner time and keeps every test:
+
+- **Run less on every pull request.** A change runs the tests that can reach
+  it, and no others. When no test can observe the change, nothing runs.
+- **Get results sooner.** A smaller run finishes earlier, for the people who
+  wait for CI and for the agents that work against it.
+- **Keep the whole suite.** You do not have to delete or skip slow tests to
+  control the bill. With the GitHub Action, a push to `main` still runs every
+  test by default.
+- **Run too many tests, not too few.** gotia leaves a test out only when it
+  can show that the change does not reach it. When it cannot read something,
+  it selects more tests, up to the full suite.
+- **Check the selection before you rely on it.**
+  [`gotia audit`](#try-selection-beside-the-full-suite-with-gotia-audit)
+  compares a plan with a run of your full suite and lists every failed test
+  that the plan left out.
+- **Plan in seconds.** On a repository with 410 test packages, a plan took
+  about 6 seconds with the index cached, and 15 to 28 seconds without it.
+
+How much runner time you save depends on your repository: the size of the
+suite, and how much of it a typical change reaches. To measure it, run gotia
+in a second job beside your full suite, and compare the time of the two jobs
+on your own pull requests before you change your CI.
 
 ## Install
+
+gotia requires Go 1.27 or later.
 
 ```bash
 go install github.com/ivanvanderbyl/gotia/cmd/gotia@latest
