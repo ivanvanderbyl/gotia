@@ -65,10 +65,17 @@ jobs:
           PLAN: ${{ steps.gotia.outputs.plan }}
           CANDIDATES: ${{ steps.gotia.outputs.candidates }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          RUN: ${{ steps.gotia.outputs.run }}
         run: |
           # The action fetched the history up to the merge base.
           git merge-base "$BASE" HEAD
           echo "full suite: ${{ steps.gotia.outputs.full-suite }}, shards: $MATRIX"
+          # A change to a file that .gotia.json ignores, such as the README,
+          # selects no tests. There is then no test output to audit.
+          if [ "$RUN" != true ]; then
+            echo "no test can observe this change"
+            exit 0
+          fi
           : > "$RUNNER_TEMP/test-output.json"
           # Round robin stands in for depot tests split.
           for i in $(jq -r '.[]' <<< "$MATRIX"); do
