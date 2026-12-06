@@ -112,6 +112,58 @@ func BuildPlan(opts Options) (*Plan, error) {
 	return plan.Build(plan.Options{Source: src, Dir: dir, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags, Config: cfg, Cache: cache})
 }
 
+// ConfigFile is a config file opened for editing. AddFull, AddIgnore, AddMap
+// and Remove change it, and Save writes it.
+type ConfigFile struct {
+	*Config
+	// Path is the file. It need not exist until Save writes it.
+	Path string
+
+	root, dir string
+}
+
+// OpenConfig reads the config of the checkout that contains dir. It reads
+// file, or the .gotia.json at the root of the checkout when file is empty.
+// A missing file is an empty config.
+func OpenConfig(dir, file string) (*ConfigFile, error) {
+	if dir == "" {
+		dir = "."
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	// Git prints the root with symbolic links resolved, so the directory
+	// that paths are relative to is resolved the same way.
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
+	root, err := changes.Root(abs)
+	if err != nil {
+		return nil, err
+	}
+	if file == "" {
+		file = filepath.Join(root, plan.ConfigName)
+	}
+	cfg, err := plan.LoadConfig(file)
+	if err != nil {
+		return nil, err
+	}
+	return &ConfigFile{Config: cfg, Path: file, root: root, dir: abs}, nil
+}
+
+// Pattern turns a path into the pattern that matches only that file or
+// directory. The path is relative to the directory given to OpenConfig. An
+// argument with *, ? or [ is a pattern already and is returned as written.
+func (f *ConfigFile) Pattern(arg string) (string, error) {
+	return plan.PatternFor(f.root, f.dir, arg)
+}
+
+// Save writes the config to Path.
+func (f *ConfigFile) Save() error {
+	return f.Write(f.Path)
+}
+
 func openCache(dir, cacheDir string, disabled bool) (index.Cache, error) {
 	if disabled {
 		return nil, nil

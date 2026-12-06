@@ -78,6 +78,24 @@ const usage = `Usage:
     if there is one. Run it beside the full suite before relying on
     selection.
 
+  gotia config <verb> [flags] [paths]
+
+    Edits .gotia.json, which says what a change to a file that is not Go
+    source means.
+
+      ignore PATH...                  no test reads these files
+      full PATH...                    a change to these files runs every test
+      map --packages PKG,... PATH...  the tests of these packages read these files
+      remove PATH...                  take these files out of every rule
+      list                            print the rules
+
+    A path is relative to the current directory and matches only that file
+    or directory. An argument with *, ? or [ is a pattern, relative to the
+    root of the repository. Quote it so that the shell does not expand it.
+
+      gotia config ignore docs/ README.md
+      gotia config map --packages example.com/shop/internal/testdb migrations/
+
 Run 'gotia <command> -h' for the flags of a command.
 `
 
@@ -99,6 +117,8 @@ func main() {
 		os.Exit(runAudit(os.Args[2:]))
 	case "explain":
 		os.Exit(runExplain(os.Args[2:]))
+	case "config":
+		os.Exit(runConfig(os.Args[2:]))
 	case "help", "-h", "--help":
 		fmt.Fprint(os.Stdout, usage)
 	default:
@@ -506,4 +526,123 @@ func runAudit(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func runConfig(args []string) int {
+	const verbs = "gotia: usage: gotia config ignore|full|map|remove|list [flags] [paths]"
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, verbs)
+		return 2
+	}
+	verb := args[0]
+	if !slices.Contains([]string{"ignore", "full", "map", "remove", "list"}, verb) {
+		fmt.Fprintln(os.Stderr, verbs)
+		return 2
+	}
+	fs := flag.NewFlagSet("config "+verb, flag.ContinueOnError)
+	dir := fs.String("C", ".", "directory inside the checkout; paths are relative to it")
+	config := fs.String("config", "", "config file (default: .gotia.json at the root of the checkout)")
+	packages := new(string)
+	if verb == "map" {
+		packages = fs.String("packages", "", "import paths of the packages whose tests read the files, separated by commas")
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(os.Stderr, "gotia: config: %v\n", err)
+		return 2
+	}
+	for _, arg := range fs.Args() {
+		if strings.HasPrefix(arg, "-") {
+			return fail(fmt.Errorf("%q is not a path; flags go before the paths", arg))
+		}
+	}
+	var pkgs []string
+	for pkg := range strings.SplitSeq(*packages, ",") {
+		pkg = strings.TrimSpace(pkg)
+		if strings.HasPrefix(pkg, ".") || strings.HasPrefix(pkg, "/") {
+			return fail(fmt.Errorf("%q is not an import path such as example.com/shop/internal/testdb", pkg))
+		}
+		if pkg != "" {
+			pkgs = append(pkgs, pkg)
+		}
+	}
+	switch {
+	case verb == "list" && fs.NArg() > 0:
+		return fail(errors.New("list takes no paths"))
+	case verb != "list" && fs.NArg() == 0:
+		return fail(fmt.Errorf("%s needs a path or a pattern", verb))
+	case verb == "map" && len(pkgs) == 0:
+		return fail(errors.New("map needs --packages, the import paths of the packages whose tests read the files"))
+	}
+
+	f, err := gotia.OpenConfig(*dir, *config)
+	if err != nil {
+		return fail(err)
+	}
+	before := configLines(f.Config)
+	if verb == "list" {
+		if len(before) == 0 {
+			fmt.Fprintf(os.Stderr, "gotia: no rules in %s\n", f.Path)
+		}
+		for _, line := range before {
+			fmt.Println(line)
+		}
+		return 0
+	}
+	for _, arg := range fs.Args() {
+		pat, err := f.Pattern(arg)
+		if err != nil {
+			return fail(err)
+		}
+		switch verb {
+		case "ignore":
+			f.AddIgnore(pat)
+		case "full":
+			f.AddFull(pat)
+		case "map":
+			f.AddMap(pat, pkgs)
+		case "remove":
+			f.Remove(pat)
+		}
+	}
+	after := configLines(f.Config)
+	if slices.Equal(before, after) {
+		fmt.Fprintf(os.Stderr, "gotia: no change to %s\n", f.Path)
+		return 0
+	}
+	if err := f.Save(); err != nil {
+		return fail(err)
+	}
+	// The rules that went and the rules that came say everything the edit
+	// did, including a pattern that moved from one kind of rule to another.
+	for _, line := range before {
+		if !slices.Contains(after, line) {
+			fmt.Println("- " + line)
+		}
+	}
+	for _, line := range after {
+		if !slices.Contains(before, line) {
+			fmt.Println("+ " + line)
+		}
+	}
+	return 0
+}
+
+// configLines lists the rules of a config, one pattern per line.
+func configLines(c *gotia.Config) []string {
+	var lines []string
+	for _, pat := range c.Full {
+		lines = append(lines, "full    "+pat)
+	}
+	for _, pat := range c.Ignore {
+		lines = append(lines, "ignore  "+pat)
+	}
+	for _, m := range c.Map {
+		for _, pat := range m.Paths {
+			lines = append(lines, "map     "+pat+" -> "+strings.Join(m.Packages, ", "))
+		}
+	}
+	return lines
 }

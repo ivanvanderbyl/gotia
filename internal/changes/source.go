@@ -59,6 +59,15 @@ func (g *Git) git(args ...string) ([]byte, error) {
 	return out, nil
 }
 
+// Root finds the root of the checkout that contains dir.
+func Root(dir string) (string, error) {
+	top, err := (&Git{Dir: dir}).git("rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(top)), nil
+}
+
 // Resolve finds the repository root and the base commit.
 func (g *Git) Resolve() error {
 	if g.root != "" {
