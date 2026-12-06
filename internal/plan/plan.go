@@ -369,8 +369,6 @@ func Build(opts Options) (*Plan, error) {
 	for _, f := range files {
 		name := path.Base(f.Path)
 		switch {
-		case f.Path == ConfigName:
-			return b.full("%s changed", ConfigName), nil
 		case opts.Config.full(f.Path):
 			return b.full("%s matches a full rule", f.Path), nil
 		case opts.Config.ignored(f.Path) && !isGoFile(f.Path):
@@ -595,9 +593,15 @@ func (b *builder) classify(f changes.File) (reason string, err error) {
 		basePkgs, _ := b.base.packagesOf(f.Path)
 		compiled = len(headPkgs)+len(basePkgs) > 0
 	}
-	if cfg.ignored(f.Path) && !compiled {
-		b.note(f.Path, EffectIgnored, "matches an ignore rule")
-		return "", nil
+	if !compiled {
+		switch {
+		case cfg.ignored(f.Path):
+			b.note(f.Path, EffectIgnored, "matches an ignore rule")
+			return "", nil
+		case builtinIgnored(f.Path) && len(cfg.mapped(f.Path)) == 0:
+			b.note(f.Path, EffectIgnored, "ignored by default")
+			return "", nil
+		}
 	}
 	if isGoFile(f.Path) {
 		// Tests that read Go source from disk can observe any edit.

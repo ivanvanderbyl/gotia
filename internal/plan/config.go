@@ -141,6 +141,15 @@ func (c *Config) ignored(file string) bool {
 	return false
 }
 
+// builtinIgnore lists files that no test is taken to read: the config
+// itself and the guidance that repositories keep for coding agents. A full
+// or map rule of the config that matches such a file takes precedence.
+var builtinIgnore = []string{"/" + ConfigName, ".agents/", "AGENTS.md", "CLAUDE.md"}
+
+func builtinIgnored(file string) bool {
+	return slices.ContainsFunc(builtinIgnore, func(pat string) bool { return matchPattern(pat, file) })
+}
+
 func (c *Config) mapped(file string) []string {
 	var out []string
 	for _, m := range c.Map {
