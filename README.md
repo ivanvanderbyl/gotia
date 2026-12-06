@@ -448,6 +448,12 @@ Patterns are relative to the root of the repository:
   a segment and `**` matches any number of directories. A leading slash
   anchors a name to the root, as in `/README.md`.
 
+As in a `.gitignore` file, a pattern with a slash that matches a directory
+also matches every file under it. `docs/*` covers `docs/guide/intro.md`, and
+`pkg/*/testdata` covers the files in each of those directories. The directory
+names of a `dir/` pattern can use `*` too, as in `pkg/*/testdata/`. A pattern
+without a slash matches file names only.
+
 gotia ignores these files without a rule:
 
 - `.gotia.json` at the root of the repository.

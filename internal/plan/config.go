@@ -96,20 +96,33 @@ func checkPattern(pat string) error {
 //   - Any other pattern is matched one path segment at a time with
 //     path.Match, and a "**" segment matches any number of directories. A
 //     leading slash anchors a single name to the root: "/README.md".
+//
+// As in a .gitignore file, a pattern of the first or the last kind that
+// matches a directory matches every file under it, so "docs/*" covers
+// docs/guide/intro.md.
 func matchPattern(pat, file string) bool {
-	if strings.HasSuffix(pat, "/") {
-		return strings.HasPrefix(file, strings.TrimPrefix(pat, "/"))
+	segs := strings.Split(file, "/")
+	if dir, ok := strings.CutSuffix(pat, "/"); ok {
+		dir = strings.TrimPrefix(dir, "/")
+		// The name as written comes first, so that a directory whose own
+		// name has a wildcard character still matches.
+		return strings.HasPrefix(file, strings.TrimPrefix(pat, "/")) ||
+			matchSegments(strings.Split(dir, "/"), segs[:len(segs)-1])
 	}
 	if !strings.Contains(pat, "/") {
 		ok, _ := path.Match(pat, path.Base(file))
 		return ok
 	}
-	return matchSegments(strings.Split(strings.TrimPrefix(pat, "/"), "/"), strings.Split(file, "/"))
+	return matchSegments(strings.Split(strings.TrimPrefix(pat, "/"), "/"), segs)
 }
 
+// matchSegments reports whether the pattern matches the path, or a
+// directory above it.
 func matchSegments(pat, file []string) bool {
 	if len(pat) == 0 {
-		return len(file) == 0
+		// The whole pattern matched the segments so far. Any that remain
+		// are inside the directory it matched.
+		return true
 	}
 	if pat[0] == "**" {
 		for i := 0; i <= len(file); i++ {
