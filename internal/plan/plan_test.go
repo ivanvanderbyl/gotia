@@ -544,6 +544,27 @@ func TestPlan(t *testing.T) {
 			want:   selection{"fix/island": {whole}},
 		},
 		{
+			name: "files ignored by default",
+			edit: both(
+				set("fee/CLAUDE.md", "Notes for coding agents.\n"),
+				set("AGENTS.md", "Notes for coding agents.\n"),
+				set(".agents/skills/review/SKILL.md", "How to review.\n"),
+				set(".gotia.json", "{}\n")),
+			want: selection{},
+		},
+		{
+			name:   "map rule on a file ignored by default",
+			edit:   set("fee/CLAUDE.md", "Notes for coding agents.\n"),
+			config: plan.Config{Map: []plan.MapRule{{Paths: []string{"CLAUDE.md"}, Packages: []string{"fix/island"}}}},
+			want:   selection{"fix/island": {whole}},
+		},
+		{
+			name:   "full rule on a file ignored by default",
+			edit:   set("AGENTS.md", "Notes for coding agents.\n"),
+			config: plan.Config{Full: []string{"AGENTS.md"}},
+			full:   true,
+		},
+		{
 			name:   "file matching a full rule",
 			edit:   replace("fee/fee.go", "func Fee() int { return 2 }", "func Fee() int { return 3 }"),
 			config: plan.Config{Full: []string{"fee/"}},
