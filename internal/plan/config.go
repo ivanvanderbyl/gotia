@@ -142,9 +142,10 @@ func (c *Config) ignored(file string) bool {
 }
 
 // builtinIgnore lists files that no test is taken to read: the config
-// itself and the guidance that repositories keep for coding agents. A full
-// or map rule of the config that matches such a file takes precedence.
-var builtinIgnore = []string{"/" + ConfigName, ".agents/", "AGENTS.md", "CLAUDE.md"}
+// itself, the attributes that git gives to paths, and the guidance that
+// repositories keep for coding agents. A full or map rule of the config that
+// matches such a file takes precedence.
+var builtinIgnore = []string{"/" + ConfigName, ".gitattributes", ".agents/", "AGENTS.md", "CLAUDE.md"}
 
 func builtinIgnored(file string) bool {
 	return slices.ContainsFunc(builtinIgnore, func(pat string) bool { return matchPattern(pat, file) })
