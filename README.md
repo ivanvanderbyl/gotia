@@ -448,9 +448,7 @@ $ gotia config ignore docs/ README.md
 - Flags go after the verb, as in `gotia config ignore -C docs guide/`.
   `--config` names another file.
 
-gotia writes the file with one pattern per line. A change to `.gotia.json`
-selects the full suite, so the pull request that edits the config runs every
-test.
+gotia writes the file with one pattern per line.
 
 ## Try selection beside the full suite with `gotia audit`
 
