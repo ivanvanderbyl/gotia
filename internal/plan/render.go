@@ -200,6 +200,7 @@ func RunPattern(names []string) string {
 func (p *Plan) Summary(w io.Writer) {
 	if p.Full != nil {
 		fmt.Fprintf(w, "gotia: full suite: %s\n", p.Full.Reason)
+		p.Since.summary(w)
 		return
 	}
 	s := p.Stats
@@ -236,9 +237,39 @@ func (p *Plan) Summary(w io.Writer) {
 		}
 		fmt.Fprintf(w, "gotia:   %d in full: %s\n", r.n, r.reason)
 	}
+	p.Since.summary(w)
 	for _, c := range p.Changed {
 		if c.Coverage == "none" {
 			fmt.Fprintf(w, "gotia: no test depends on %s %s.%s (%s:%d)\n", c.Kind, c.Package, c.Name, c.File, c.Line)
 		}
+	}
+}
+
+// describe says in one sentence what the comparison with the later revision
+// did to the plan.
+func (s *Since) describe() string {
+	rev := s.Revision
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	count := func(sel Selected) string {
+		if sel.FullSuite {
+			return "every test"
+		}
+		return fmt.Sprintf("%s in %s", plural(sel.Tests, "test"), plural(sel.Packages, "package"))
+	}
+	switch {
+	case s.Skipped != "":
+		return fmt.Sprintf("not narrowed to the change since %s, so the plan covers the whole change: %s", rev, s.Skipped)
+	case s.Change.FullSuite:
+		return fmt.Sprintf("the change since %s can affect every test, so the plan covers the whole change", rev)
+	default:
+		return fmt.Sprintf("narrowed to the change since %s: the whole change selects %s and the change since then %s", rev, count(s.WholeChange), count(s.Change))
+	}
+}
+
+func (s *Since) summary(w io.Writer) {
+	if s != nil {
+		fmt.Fprintf(w, "gotia: %s\n", s.describe())
 	}
 }

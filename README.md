@@ -174,6 +174,45 @@ gotia keeps an index in a `gotia` directory inside the Go build cache. Restore
 the Go build cache between CI runs to keep the index. Use `--cache-dir` to
 store the index elsewhere.
 
+## Plan only what changed since the last passing run
+
+A pull request that is pushed to again, or rebased, has already run most of
+its tests. `--since` names a commit at which the tests of the change passed,
+such as the commit that the last passing CI run of the pull request tested:
+
+```bash
+gotia plan --base origin/main --since "$LAST_PASSING_COMMIT"
+```
+
+gotia then plans twice against the same head, from `--base` and from
+`--since`, and selects only the tests that are in both plans:
+
+- A test that the change since `--since` cannot affect behaves as it did at
+  that commit, where it passed.
+- A test that the change since `--base` cannot affect behaves as it does on
+  the base branch.
+
+After a rebase, the change since `--since` includes what the base branch
+gained, so a test of the pull request runs again when the base branch changed
+something it depends on. A second plan reuses the index of the first and adds
+little time.
+
+- **The commit must be one whose tests passed.** A run that itself ran a
+  gotia plan counts. A failed or cancelled run does not: name the last run
+  that passed, or leave `--since` out.
+- **The base branch must pass its own tests,** for example because a merge
+  queue runs every test. `--since` relies on that for the tests it leaves
+  out, as `--base` does.
+- **Name the tree that the run tested.** A `pull_request` workflow tests the
+  merge of the pull request with its base branch, which is `GITHUB_SHA`, not
+  the head commit of the pull request.
+- **The checkout must contain the commit.** Fetch it first, for example with
+  `git fetch --depth=1 origin "$LAST_PASSING_COMMIT"`.
+
+If gotia cannot compare with `--since`, the plan covers the whole change, and
+the summary says why. The JSON plan records the comparison in its `since`
+field. `--since` does not work with `--base-dir` and `--head-dir`.
+
 ## Split a plan across shards
 
 `gotia plan --candidates FILE` also writes the packages of the plan to split,
@@ -307,6 +346,7 @@ to the job summary.
 | Input | Default | Meaning |
 |---|---|---|
 | `base` | the pull request's base commit | Revision to compare with. Without one, the plan is the full suite. |
+| `since` | | A commit at which the tests of the change passed. The plan then leaves out the tests that the change since that commit cannot affect. |
 | `packages` | `./...` | Package patterns, separated by spaces. |
 | `working-directory` | `.` | Where the go command runs. |
 | `strict` | `false` | Fail the step when the analysis fails. |
