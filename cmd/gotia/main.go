@@ -44,6 +44,12 @@ const usage = `Usage:
     If the analysis fails, the plan is the full suite and the reason goes to
     standard error. Use --strict to exit with status 1 instead.
 
+    With --since REV, a revision at which the tests passed, such as the
+    commit of the last passing CI run, the plan leaves out the tests that
+    the change since REV cannot affect.
+
+      gotia plan --base origin/main --since "$LAST_PASSING_COMMIT"
+
     With --candidates FILE it also writes the packages to split across
     shards, one import path per line, for 'depot tests split'.
 
@@ -205,6 +211,7 @@ func planLines(name string, args []string) (p *planned, status int) {
 	dir := fs.String("C", ".", "directory inside the checkout; the go command runs there")
 	base := fs.String("base", "", "git revision to compare the working tree with")
 	exact := fs.Bool("exact-base", false, "compare with --base itself instead of its merge base with HEAD")
+	since := fs.String("since", "", "a later revision than --base at which the tests passed, such as the commit of the\nlast passing CI run: select only the tests that the change since then can also affect")
 	baseDir := fs.String("base-dir", "", "compare two directory trees: the base tree")
 	headDir := fs.String("head-dir", "", "compare two directory trees: the head tree")
 	config := fs.String("config", "", "config file (default: .gotia.json at the root of the tree)")
@@ -277,7 +284,7 @@ func planLines(name string, args []string) (p *planned, status int) {
 		}
 	}()
 
-	opts := gotia.Options{Dir: *dir, Base: *base, ExactBase: *exact, BaseDir: *baseDir, HeadDir: *headDir,
+	opts := gotia.Options{Dir: *dir, Base: *base, ExactBase: *exact, Since: *since, BaseDir: *baseDir, HeadDir: *headDir,
 		Patterns: patterns, ConfigFile: *config, CacheDir: *cacheDir, NoCache: *noCache, BuildFlags: buildFlags}
 	plan, err := gotia.BuildPlan(opts)
 	if err != nil {

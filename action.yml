@@ -11,6 +11,13 @@ inputs:
       Git revision to compare with. The plan covers what changed since its
       merge base with HEAD. Without one, the plan is the full suite.
     default: ${{ github.event.pull_request.base.sha }}
+  since:
+    description: >
+      A commit at which the tests of the change passed, such as the commit
+      that the last passing run of the pull request tested. The plan then
+      leaves out the tests that the change since that commit cannot affect.
+      The action fetches the commit when the checkout does not have it.
+    default: ''
   packages:
     description: Package patterns whose tests are candidates, separated by spaces.
     default: ./...
@@ -117,6 +124,7 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         BASE: ${{ inputs.base }}
+        SINCE: ${{ inputs.since }}
         PACKAGES: ${{ inputs.packages }}
         STRICT: ${{ inputs.strict }}
         SHARDS: ${{ inputs.shards }}
@@ -170,6 +178,13 @@ runs:
             echo "::warning::The checkout does not reach the merge base with $BASE, and the action could not fetch it within 1000 commits of history. Check out with fetch-depth: 0."
           fi
         fi
+        # The commit that an earlier run tested is often on no branch, so
+        # a checkout does not have it. Without it gotia plans the whole
+        # change.
+        if [ -n "$SINCE" ] && ! git cat-file -e "$SINCE^{commit}" 2> /dev/null; then
+          git fetch --quiet --no-tags --depth=1 origin "$SINCE" ||
+            echo "::warning::Could not fetch $SINCE, so the plan covers the whole change."
+        fi
         # gotia counts untracked files as changes, so leftovers of an
         # earlier step make the plan larger.
         untracked=$(git status --porcelain --untracked-files=all | grep '^??' | head -5 || true)
@@ -183,6 +198,7 @@ runs:
         # neither gotia nor the plan.
         flags=(--json "$out/plan.json" --cache-dir "${CACHE_DIR/#\~/$HOME}" --github-output "$GITHUB_OUTPUT")
         [ -n "$BASE" ] && flags+=(--base "$BASE")
+        [ -n "$BASE" ] && [ -n "$SINCE" ] && flags+=(--since "$SINCE")
         [ "$STRICT" = true ] && flags+=(--strict)
         [ -n "$TAGS" ] && flags+=("--tags=$TAGS")
         [ "$SHARDS" -gt 0 ] && flags+=(--candidates "$out/candidates.txt" --shards "$SHARDS" --shard-size "$SHARD_SIZE")

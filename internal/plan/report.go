@@ -49,6 +49,9 @@ func (p *Plan) Report() Report {
 			s.SelectedPackages, plural(s.TestPackages, "test package"), s.WholePackages,
 			plural(s.SelectedTests, "single test"), s.Tests(), plural(s.TotalTests, "test"))
 	}
+	if p.Since != nil {
+		fmt.Fprintf(&sum, "\n**Incremental:** %s.\n", strings.TrimSuffix(p.Since.describe(), "."))
+	}
 	var untested []string
 	for _, c := range p.Changed {
 		if c.Coverage == "none" {
@@ -71,7 +74,15 @@ func (p *Plan) Report() Report {
 			rows[i] = row("`"+f.Path+"`", f.Effect, f.Detail)
 		}
 		text.WriteString("### Changed files\n\n| File | Effect | Detail |\n|---|---|---|\n")
-		writeRows(&text, rows, share, "\n%d more not shown.")
+		writeRows(&text, rows, share/2, "\n%d more not shown.")
+	}
+	if p.Since != nil && len(p.Since.Files) > 0 {
+		rows := make([]string, len(p.Since.Files))
+		for i, f := range p.Since.Files {
+			rows[i] = row("`"+f.Path+"`", f.Effect, f.Detail)
+		}
+		text.WriteString("\n### Files changed since the last passing run\n\n| File | Effect | Detail |\n|---|---|---|\n")
+		writeRows(&text, rows, share/2, "\n%d more not shown.")
 	}
 	if len(p.Changed) > 0 {
 		rows := make([]string, len(p.Changed))

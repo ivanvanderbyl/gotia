@@ -57,6 +57,13 @@ type Options struct {
 	// at the merge base of Base and HEAD, which is what a pull request
 	// changes.
 	ExactBase bool
+	// Since is a git revision later than Base at which the tests that the
+	// change affects passed, such as the commit of the last passing CI run
+	// of a pull request. The plan then selects only the tests that the
+	// change since Base and the change since Since can both affect. If
+	// Since cannot be compared, the plan covers the whole change and its
+	// Since field says why.
+	Since string
 	// BaseDir and HeadDir compare two directory trees without git.
 	BaseDir, HeadDir string
 	// Patterns are the packages whose tests are candidates. Default: ./...
@@ -75,6 +82,8 @@ func BuildPlan(opts Options) (*Plan, error) {
 	var src changes.Source
 	dir := opts.Dir
 	switch {
+	case opts.Since != "" && (opts.Base == "" || opts.BaseDir != "" || opts.HeadDir != ""):
+		return nil, errors.New("Since needs Base, and does not work with BaseDir and HeadDir")
 	case opts.BaseDir != "" && opts.HeadDir != "":
 		base, err := filepath.Abs(opts.BaseDir)
 		if err != nil {
@@ -118,7 +127,27 @@ func BuildPlan(opts Options) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	return plan.Build(plan.Options{Source: src, Dir: dir, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags, Config: cfg, Cache: cache})
+	popts := plan.Options{Source: src, Dir: dir, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags, Config: cfg, Cache: cache, Head: &plan.Head{}}
+	p, err := plan.Build(popts)
+	if err != nil || opts.Since == "" || !p.Runs() {
+		// A plan that runs nothing has nothing to narrow.
+		return p, err
+	}
+	// Whatever stops the second comparison leaves the plan of the whole
+	// change, which runs more tests and never fewer.
+	since := &changes.Git{Dir: dir, Base: opts.Since}
+	if err := since.Resolve(); err != nil {
+		p.Since = &plan.Since{Revision: opts.Since, Skipped: err.Error()}
+		return p, nil
+	}
+	popts.Source = since
+	sp, err := plan.Build(popts)
+	if err != nil {
+		revision, _ := since.Describe()
+		p.Since = &plan.Since{Revision: revision, Skipped: err.Error()}
+		return p, nil
+	}
+	return plan.Narrow(p, sp), nil
 }
 
 // ConfigFile is a config file opened for editing. AddFull, AddIgnore, AddMap

@@ -49,6 +49,17 @@ type Options struct {
 	BuildFlags []string
 	Config     *Config
 	Cache      index.Cache
+	// Head, when set, keeps what Build loads from the head tree, so that
+	// another Build of the same tree with another base does not load it
+	// again.
+	Head *Head
+}
+
+// Head is the package graph and the index of a head tree. Its zero value is
+// ready for the first Build that is given it.
+type Head struct {
+	g   *meta.Graph
+	idx *index.Index
 }
 
 // Plan is the set of tests to run for a change.
@@ -65,6 +76,9 @@ type Plan struct {
 	// Changed lists the changed declarations.
 	Changed []ChangedDecl `json:"changed"`
 	Stats   Stats         `json:"stats"`
+	// Since is set when the plan was also compared with a later revision
+	// than the base. It says what that comparison did to the plan.
+	Since *Since `json:"since,omitzero"`
 }
 
 // FullSuite says why selection was not possible.
@@ -80,6 +94,9 @@ type PackagePlan struct {
 	Reason string `json:"reason,omitzero"`
 	// Tests are the selected tests when Whole is false.
 	Tests []TestSelection `json:"tests,omitzero"`
+
+	// total counts the top-level tests of the binary.
+	total int
 }
 
 // TestSelection is one selected test.
@@ -395,10 +412,16 @@ func Build(opts Options) (*Plan, error) {
 		}
 	}
 
-	g, err := meta.Load(meta.Options{Dir: opts.Dir, BuildFlags: opts.BuildFlags, Patterns: opts.Patterns})
-	if err != nil {
-		return nil, fmt.Errorf("head: %w", err)
+	if opts.Head == nil {
+		opts.Head = &Head{}
 	}
+	if opts.Head.g == nil {
+		opts.Head.g, err = meta.Load(meta.Options{Dir: opts.Dir, BuildFlags: opts.BuildFlags, Patterns: opts.Patterns})
+		if err != nil {
+			return nil, fmt.Errorf("head: %w", err)
+		}
+	}
+	g := opts.Head.g
 	b.head = newSide(root, g)
 
 	if needBase {
@@ -423,10 +446,13 @@ func Build(opts Options) (*Plan, error) {
 	// the changes that select the full suite whatever the index says.
 	for pass := range 2 {
 		if pass == 1 {
-			b.idx, err = index.Build(g, opts.Cache, opts.BuildFlags)
-			if err != nil {
-				return nil, fmt.Errorf("index: %w", err)
+			if opts.Head.idx == nil {
+				opts.Head.idx, err = index.Build(g, opts.Cache, opts.BuildFlags)
+				if err != nil {
+					return nil, fmt.Errorf("index: %w", err)
+				}
 			}
+			b.idx = opts.Head.idx
 			b.plan.Stats.Index = b.idx.Stats
 			b.plan.Files = b.plan.Files[:0]
 			clear(b.seeds)
@@ -1134,6 +1160,7 @@ func (b *builder) selectTests() error {
 		if bn.out == nil {
 			continue
 		}
+		bn.out.total = len(bn.tests)
 		b.plan.Packages = append(b.plan.Packages, *bn.out)
 		b.plan.Stats.SelectedPackages++
 		if bn.out.Whole {
