@@ -78,6 +78,8 @@ const usage = `Usage:
     if there is one. Run it beside the full suite before relying on
     selection.
 
+      go test -json ./... | gotia audit --plan plan.json
+
   gotia config <verb> [flags] [paths]
 
     Edits .gotia.json, which says what a change to a file that is not Go
@@ -330,6 +332,16 @@ func runShard(args []string) int {
 		return fail(fmt.Errorf("%s: %w", *planFile, err))
 	}
 	var in io.Reader = os.Stdin
+	asked := false
+	fs.Visit(func(f *flag.Flag) { asked = asked || f.Name == "packages" })
+	if !asked && stdinIsTerminal() {
+		fmt.Fprint(os.Stderr, `gotia: shard: standard input is a terminal, so there are no packages to read.
+Pipe in the packages of this shard, one per line, or name a file that holds them:
+
+  gotia shard --plan plan.json --packages shard.txt
+`)
+		return 2
+	}
 	if *pkgFile != "-" {
 		f, err := os.Open(*pkgFile)
 		if err != nil {
@@ -498,6 +510,15 @@ func runAudit(args []string) int {
 		return fail(fmt.Errorf("%s: %w", *planFile, err))
 	}
 	var events io.Reader = os.Stdin
+	if fs.NArg() == 0 && stdinIsTerminal() {
+		fmt.Fprint(os.Stderr, `gotia: audit: standard input is a terminal, so there is no test output to read.
+Pipe in the 'go test -json' output of a run of every test, or name a file that holds it:
+
+  go test -json ./... | gotia audit --plan plan.json
+  gotia audit --plan plan.json test-output.json
+`)
+		return 2
+	}
 	if fs.NArg() == 1 && fs.Arg(0) != "-" {
 		f, err := os.Open(fs.Arg(0))
 		if err != nil {
@@ -526,6 +547,18 @@ func runAudit(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// stdinIsTerminal reports whether standard input is a terminal. A command
+// that reads one waits for typing that nobody intends to do.
+func stdinIsTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	// The null device is a character device too, but reading it ends at once.
+	null, err := os.Stat(os.DevNull)
+	return err != nil || !os.SameFile(fi, null)
 }
 
 func runConfig(args []string) int {

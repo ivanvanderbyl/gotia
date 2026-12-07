@@ -526,6 +526,13 @@ gotia audit --plan gotia-plan.json test-output.json
 plan, and exits with status 1 if there is one. Such a test either fails
 whatever the change is, or was wrongly left out.
 
+`gotia audit` does not run any test. Without a file, it reads the test output
+from standard input:
+
+```bash
+go test -json ./... | gotia audit --plan gotia-plan.json
+```
+
 ## Check the analysis with `gotia verify`
 
 Selection is correct only if every function a test runs is connected to that
