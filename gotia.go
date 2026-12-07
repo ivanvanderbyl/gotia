@@ -33,9 +33,18 @@ type (
 	FileChange    = plan.FileChange
 	ChangedDecl   = plan.ChangedDecl
 	Stats         = plan.Stats
+	Report        = plan.Report
 	Config        = plan.Config
 	MapRule       = plan.MapRule
 )
+
+// ShardCount returns how many shards to split a number of candidate
+// packages across: one for every size packages or part of that, and at most
+// the limit.
+func ShardCount(candidates, limit, size int) int { return plan.ShardCount(candidates, limit, size) }
+
+// Deal splits the candidates across n shards by dealing them in turn.
+func Deal(candidates []string, n int) [][]string { return plan.Deal(candidates, n) }
 
 // Options configure BuildPlan.
 type Options struct {

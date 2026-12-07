@@ -80,8 +80,8 @@ jobs:
           # Round robin stands in for depot tests split.
           for i in $(jq -r '.[]' <<< "$MATRIX"); do
             awk -v i="$i" -v n="$TOTAL" '(NR - 1) % n == i' "$CANDIDATES" > "$RUNNER_TEMP/shard-$i.txt"
-            gotia shard --plan "$PLAN" --packages "$RUNNER_TEMP/shard-$i.txt"
-            gotia shard --plan "$PLAN" --packages "$RUNNER_TEMP/shard-$i.txt" -- go test -json >> "$RUNNER_TEMP/test-output.json"
+            gotia shard --plan "$PLAN" --packages "$RUNNER_TEMP/shard-$i.txt" --strict
+            gotia shard --plan "$PLAN" --packages "$RUNNER_TEMP/shard-$i.txt" --strict -- go test -json >> "$RUNNER_TEMP/test-output.json"
           done
           gotia audit --plan "$PLAN" "$RUNNER_TEMP/test-output.json"
 

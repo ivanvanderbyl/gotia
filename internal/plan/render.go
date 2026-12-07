@@ -117,6 +117,54 @@ func (p *Plan) Shard(pkgs []string) *Plan {
 	return &s
 }
 
+// Runs reports whether the plan runs any test.
+func (p *Plan) Runs() bool { return p.Full != nil || len(p.Packages) > 0 }
+
+// Unplanned returns the packages among pkgs that the plan does not select,
+// in the order given. Shard leaves them out, so a shard whose packages come
+// from another plan would pass without running them. A full-suite plan
+// selects every package.
+func (p *Plan) Unplanned(pkgs []string) []string {
+	if p.Full != nil {
+		return nil
+	}
+	planned := map[string]bool{}
+	for _, pp := range p.Packages {
+		planned[pp.Package] = true
+	}
+	var missing []string
+	for _, pkg := range pkgs {
+		if !planned[pkg] {
+			missing = append(missing, pkg)
+		}
+	}
+	return missing
+}
+
+// ShardCount returns how many shards to split candidates packages across:
+// one for every size packages or part of that, and at most the limit. It is
+// 0 when there are no candidates, and a size below 1 counts as 1.
+func ShardCount(candidates, limit, size int) int {
+	if candidates <= 0 || limit <= 0 {
+		return 0
+	}
+	if size < 1 {
+		size = 1
+	}
+	return min(limit, (candidates+size-1)/size)
+}
+
+// Deal splits the candidates across n shards by dealing them in turn. It
+// knows nothing about how long a package takes, so the shards are balanced
+// by count only.
+func Deal(candidates []string, n int) [][]string {
+	shards := make([][]string, n)
+	for i, pkg := range candidates {
+		shards[i%n] = append(shards[i%n], pkg)
+	}
+	return shards
+}
+
 // RunPattern builds a -run value that matches exactly the named tests,
 // where a name is "Test" or "Test/Sub". The testing package splits the
 // value on "|" outside brackets into alternatives, and each alternative on

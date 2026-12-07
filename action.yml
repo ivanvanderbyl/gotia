@@ -26,6 +26,12 @@ inputs:
       step writes the candidates file and the shard-count, shard-matrix and
       matrix outputs.
     default: '0'
+  shard-size:
+    description: >
+      Packages in a shard before another shard starts, when shards is above
+      0. With the default of 1, a plan uses as many of the shards as it has
+      packages.
+    default: '1'
   tags:
     description: Build tags, as for go test -tags. The plan and the tests the action runs use them.
     default: ''
@@ -114,11 +120,11 @@ runs:
         PACKAGES: ${{ inputs.packages }}
         STRICT: ${{ inputs.strict }}
         SHARDS: ${{ inputs.shards }}
+        SHARD_SIZE: ${{ inputs.shard-size }}
         TAGS: ${{ inputs.tags }}
         PLAN_FLAGS: ${{ inputs.plan-flags }}
         TEST_FLAGS: ${{ inputs.test-flags }}
         CACHE_DIR: ${{ inputs.cache-dir }}
-        MATRIX_ENTRY_LIMIT: '100000'
       run: |
         out="$RUNNER_TEMP/gotia"
         gotia="$out/bin/gotia"
@@ -171,61 +177,35 @@ runs:
           echo "::warning::Untracked files count as changes; plan before anything writes into the checkout: $(echo "$untracked" | cut -c4- | tr '\n' ' ')"
         fi
 
-        flags=(--json "$out/plan.json" --cache-dir "${CACHE_DIR/#\~/$HOME}")
+        # gotia writes the outputs run and full-suite and, with shards, the
+        # outputs shard-count, shard-matrix and matrix. Each entry of matrix
+        # has the go test argument lines of one shard, so a matrix job needs
+        # neither gotia nor the plan.
+        flags=(--json "$out/plan.json" --cache-dir "${CACHE_DIR/#\~/$HOME}" --github-output "$GITHUB_OUTPUT")
         [ -n "$BASE" ] && flags+=(--base "$BASE")
         [ "$STRICT" = true ] && flags+=(--strict)
         [ -n "$TAGS" ] && flags+=("--tags=$TAGS")
-        [ "$SHARDS" -gt 0 ] && flags+=(--candidates "$out/candidates.txt")
+        [ "$SHARDS" -gt 0 ] && flags+=(--candidates "$out/candidates.txt" --shards "$SHARDS" --shard-size "$SHARD_SIZE")
 
         status=0
         "$gotia" plan "${flags[@]}" "${extra[@]}" "${patterns[@]}" > "$out/args.txt" 2> "$out/summary.txt" || status=$?
         cat "$out/summary.txt" >&2
-        {
-          echo '### gotia'
-          echo '```'
-          cat "$out/summary.txt"
-          echo '```'
-        } >> "$GITHUB_STEP_SUMMARY"
-        [ "$status" -eq 0 ] || exit "$status"
-
-        n=0
-        : > "$out/matrix.jsonl"
-        if [ "$SHARDS" -gt 0 ]; then
-          n=$(grep -c . "$out/candidates.txt" || true)
-          [ "$n" -gt "$SHARDS" ] && n=$SHARDS
-          # Each entry of the matrix output has the go test argument lines
-          # of one shard, so a matrix job needs neither gotia nor the plan.
-          # The packages are dealt to the shards in turn.
-          for ((i = 0; i < n; i++)); do
-            awk -v i="$i" -v n="$n" '(NR - 1) % n == i' "$out/candidates.txt" > "$out/shard-$i.txt"
-            args=$("$gotia" shard --plan "$out/plan.json" --packages "$out/shard-$i.txt")
-            # A job receives its entry in an environment variable, which
-            # Linux limits to 128 KiB. Without the -run filters the shard
-            # runs more tests, never fewer.
-            if [ "$(printf %s "$args" | wc -c)" -gt "$MATRIX_ENTRY_LIMIT" ]; then
-              echo "::warning::Shard $i of the matrix is too large to pass to a job with its -run filters, so it runs its packages in full."
-              args=$(xargs -r -n 100 < "$out/shard-$i.txt")
-            fi
-            jq -cn --argjson shard "$i" --arg args "$args" '{shard: $shard, args: $args}' >> "$out/matrix.jsonl"
-          done
+        if [ -f "$out/plan.json" ]; then
+          "$gotia" report --plan "$out/plan.json" >> "$GITHUB_STEP_SUMMARY"
+        else
+          {
+            echo '### gotia'
+            echo '```'
+            cat "$out/summary.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
         fi
+        [ "$status" -eq 0 ] || exit "$status"
 
         {
           echo "args-file=$out/args.txt"
-          if [ -s "$out/args.txt" ]; then echo "run=true"; else echo "run=false"; fi
-          if [ -f "$out/plan.json" ]; then
-            echo "plan=$out/plan.json"
-            jq -r '"full-suite=\(.full_suite != null)"' "$out/plan.json"
-          else
-            # Without --candidates, a failed analysis writes no JSON plan.
-            echo "full-suite=true"
-          fi
-          if [ "$SHARDS" -gt 0 ]; then
-            echo "candidates=$out/candidates.txt"
-            echo "shard-count=$n"
-            echo "shard-matrix=$(jq -cn --argjson n "$n" '[range($n)]')"
-            echo "matrix=$(jq -cs '{include: .}' "$out/matrix.jsonl")"
-          fi
+          echo "plan=$out/plan.json"
+          if [ "$SHARDS" -gt 0 ]; then echo "candidates=$out/candidates.txt"; fi
         } >> "$GITHUB_OUTPUT"
 
     - name: Save gotia index
