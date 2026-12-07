@@ -77,6 +77,7 @@ pin `v0.1.0`.
 | `gotia test` | Run the tests a change can affect. |
 | `gotia plan` | Print the `go test` arguments for those tests, and run nothing. |
 | `gotia shard` | Print or run the part of a plan that falls in one shard's packages. |
+| `gotia report` | Describe a plan in Markdown, or as the text of a GitHub check run. |
 | `gotia audit` | Compare a plan with a run of every test, and list failures the plan leaves out. |
 | `gotia verify` | Check the analysis of a repository against what its tests execute. |
 | `gotia explain` | Report which branches and conditions of one function the tests exercise. |
@@ -186,11 +187,15 @@ with the same `-run` filters as the unsharded plan:
 gotia plan --base origin/main --json plan.json --candidates candidates.txt > /dev/null
 depot tests split --candidates-file candidates.txt --candidate-type classname \
   --timings-type classname --index 0 --total 2 > shard.txt
-gotia shard --plan plan.json --packages shard.txt
+gotia shard --plan plan.json --packages shard.txt --strict
 ```
 
 Shards that are given every candidate between them run every test the plan
-selects, and no package runs in two shards. With a command after the flags,
+selects, and no package runs in two shards. `gotia shard` leaves out a
+package that the plan does not select. With `--strict` it fails instead, and
+runs nothing. Use `--strict` whenever the packages of a shard come from the
+candidates file, so that a shard that was given the candidates of another
+plan cannot pass without running its tests. With a command after the flags,
 `gotia shard` runs it once for each line instead, and exits with status 1 if
 any run fails. With `go test -json` as the command, gotestsum can record the
 shard in one JUnit report, whose classnames are the package import paths that
@@ -198,7 +203,7 @@ Depot keeps timings for:
 
 ```bash
 gotestsum --junitfile junit.xml --jsonfile test-output.json --raw-command -- \
-  gotia shard --plan plan.json --packages shard.txt -- go test -json -timeout=4m
+  gotia shard --plan plan.json --packages shard.txt --strict -- go test -json -timeout=4m
 depot tests report junit.xml
 ```
 
@@ -206,6 +211,57 @@ When the analysis fails, `--candidates` lists every package of the patterns
 and `--json` writes a full-suite plan, so each shard runs its packages in full.
 An empty candidates file means no test can observe the change. Without
 `--candidates`, `gotia plan` behaves as described above.
+
+### Let the plan decide the shards
+
+In a workflow, `gotia plan --github-output "$GITHUB_OUTPUT"` also writes the
+plan as step outputs, so that later jobs need no script to read it:
+
+```bash
+gotia plan --base origin/main --json plan.json --candidates candidates.txt \
+  --shards 4 --shard-size 100 --github-output "$GITHUB_OUTPUT" > /dev/null
+```
+
+| Output | Value |
+|---|---|
+| `run` | `true` when the plan runs any test. |
+| `full-suite` | `true` when every test must run. |
+| `shard-count` | With `--shards`: the number of shards to start. |
+| `shard-matrix` | With `--shards`: the shard indexes, such as `[0,1]`, for shards that split the candidates themselves. |
+| `matrix` | With `--shards`: a job matrix whose entries have the `go test` arguments of one shard each. |
+
+`--shards` is the most shards to start. A plan starts one shard for every
+`--shard-size` packages or part of that, so with `--shards 4 --shard-size 100`
+a plan of 100 packages runs in one shard and a plan of 101 in two. The default
+size of 1 starts as many shards as the plan has packages, up to the limit. A
+plan that runs no test has a `shard-count` of 0 and an empty matrix.
+
+When the analysis fails, the outputs describe the full suite, as the plan and
+the candidates file do. If gotia itself cannot run, there are no outputs, so
+give the jobs that read them a default that runs every test.
+
+## Report a plan
+
+`gotia report --plan plan.json` describes a plan written by
+`gotia plan --json` in Markdown: what it selects, the changed functions that
+no test depends on, and what every changed file and declaration was taken to
+mean. Add it to the job summary:
+
+```bash
+gotia report --plan plan.json >> "$GITHUB_STEP_SUMMARY"
+```
+
+With `--json` it prints the `title`, `summary` and `text` of a GitHub check
+run, each inside the size that GitHub accepts. This publishes the plan as a
+check run on the head commit of a pull request, from a job with the
+`checks: write` permission:
+
+```bash
+gotia report --plan plan.json --json |
+  jq --arg sha "$HEAD_SHA" \
+    '{name: "gotia", head_sha: $sha, status: "completed", conclusion: "neutral", output: .}' |
+  gh api "repos/$GITHUB_REPOSITORY/check-runs" --input -
+```
 
 ## Run as a GitHub Action
 
@@ -255,6 +311,7 @@ to the job summary.
 | `working-directory` | `.` | Where the go command runs. |
 | `strict` | `false` | Fail the step when the analysis fails. |
 | `shards` | `0` | Most shards to split across. `0` does not shard. |
+| `shard-size` | `1` | Packages in a shard before another shard starts. |
 | `tags` | | Build tags, as for `go test -tags`, for the plan and for the tests the action runs. |
 | `plan-flags` | | More `gotia plan` flags, such as `--per-package`, separated by spaces. |
 | `test` | `false` | Run the tests of the plan after planning. |
@@ -265,8 +322,8 @@ to the job summary.
 Outputs: `plan` (JSON plan path), `args-file` (argument lines path), `run`
 (`true` when any test runs), `full-suite`, and with `shards` above 0,
 `matrix` (a job matrix with the `go test` arguments of each shard),
-`candidates` (path), `shard-count` (at most one shard per package) and
-`shard-matrix` (such as `[0,1]`).
+`candidates` (path), `shard-count` (one shard for every `shard-size` packages
+of the plan, up to `shards`) and `shard-matrix` (such as `[0,1]`).
 
 ### Shard with a job matrix
 
@@ -327,7 +384,8 @@ jobs:
   the plan to the shards in turn and does not know how long each takes.
 - **A large entry loses its `-run` filters.** A job receives its entry in an
   environment variable, which Linux limits to 128 KiB. A shard whose
-  arguments exceed 100 kB runs its packages in full, and the action warns.
+  arguments exceed 100 kB runs its packages in full, and the log of the
+  action says so.
 
 ### Shard by timings on Depot CI
 
@@ -383,7 +441,7 @@ jobs:
             --candidate-type classname --timings-type classname \
             --index ${{ matrix.shard }} --total ${{ needs.plan.outputs.shards }} > "$RUNNER_TEMP/shard.txt"
           gotestsum --junitfile junit.xml --jsonfile test-output.json --raw-command -- \
-            gotia shard --plan "$RUNNER_TEMP/gotia/plan.json" --packages "$RUNNER_TEMP/shard.txt" \
+            gotia shard --plan "$RUNNER_TEMP/gotia/plan.json" --packages "$RUNNER_TEMP/shard.txt" --strict \
             -- go test -json -timeout=4m
       - if: always()
         run: depot tests report junit.xml

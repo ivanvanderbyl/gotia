@@ -47,12 +47,24 @@ const usage = `Usage:
     With --candidates FILE it also writes the packages to split across
     shards, one import path per line, for 'depot tests split'.
 
-  gotia shard --plan plan.json [--packages FILE] [command...]
+    With --github-output FILE it also appends the step outputs 'run' and
+    'full-suite' to the file, which a workflow names in GITHUB_OUTPUT. With
+    --shards N as well, it appends 'shard-count', 'shard-matrix' and
+    'matrix', a job matrix with the 'go test' arguments of each shard.
+
+  gotia shard --plan plan.json [--packages FILE] [--strict] [command...]
 
     Prints the 'go test' arguments of the part of a plan written by
     'gotia plan --json' that runs in the packages of one shard, read one per
     line from the file or standard input. With a command, such as
-    'go test -json', runs it once for each line instead.
+    'go test -json', runs it once for each line instead. With --strict, it
+    fails when a package of the shard is not in the plan.
+
+  gotia report --plan plan.json [--json]
+
+    Describes a plan written by 'gotia plan --json' in Markdown, for a job
+    summary. With --json, prints the title, summary and text of a GitHub
+    check run instead.
 
   gotia verify [flags] [packages]
 
@@ -113,6 +125,8 @@ func main() {
 		os.Exit(runPlan(os.Args[2:]))
 	case "shard":
 		os.Exit(runShard(os.Args[2:]))
+	case "report":
+		os.Exit(runReport(os.Args[2:]))
 	case "verify":
 		os.Exit(runVerify(os.Args[2:]))
 	case "audit":
@@ -199,6 +213,9 @@ func planLines(name string, args []string) (p *planned, status int) {
 	tags := fs.String("tags", "", "build tags, as for go test -tags")
 	jsonOut := fs.String("json", "", "also write the plan, with the reason for every selection, to this file")
 	candidates := fs.String("candidates", "", "also write the packages to split across shards to this file, one per line;\nwith --json, a failed analysis then writes a full-suite plan")
+	githubOutput := fs.String("github-output", "", "also append the step outputs run and full-suite to this file, which a workflow\nnames in GITHUB_OUTPUT; a failed analysis then writes them for the full suite")
+	shards := fs.Int("shards", 0, "with --github-output, the most shards to split the plan across: also append the\noutputs shard-count, shard-matrix and matrix")
+	shardSize := fs.Int("shard-size", 1, "with --shards, the packages in a shard before another shard starts")
 	perPackage := fs.Bool("per-package", false, "one go test invocation per package, with exactly its tests")
 	strict := fs.Bool("strict", false, "exit with status 1 when the analysis fails, instead of selecting the full suite")
 	quiet := fs.Bool("q", false, "do not print the summary to standard error")
@@ -209,6 +226,16 @@ func planLines(name string, args []string) (p *planned, status int) {
 	if *tags != "" {
 		buildFlags = []string{"-tags=" + *tags}
 	}
+	if (*shards != 0 || *shardSize != 1) && *githubOutput == "" {
+		fmt.Fprintln(os.Stderr, "gotia: --shards and --shard-size need --github-output, the file that receives the shard outputs")
+		return nil, 2
+	}
+	if *shards < 0 || *shardSize < 1 {
+		fmt.Fprintln(os.Stderr, "gotia: --shards must be 0 or more, and --shard-size 1 or more")
+		return nil, 2
+	}
+	out := planFiles{json: *jsonOut, candidates: *candidates, githubOutput: *githubOutput,
+		sharding: sharding{limit: *shards, size: *shardSize, perPackage: *perPackage}}
 	patterns := fs.Args()
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
@@ -232,12 +259,12 @@ func planLines(name string, args []string) (p *planned, status int) {
 			return nil, 1
 		}
 		fmt.Fprintln(os.Stderr, "gotia: full suite")
-		if *candidates != "" {
+		if out.candidates != "" || out.githubOutput != "" {
 			// The shards need a plan and candidates to split, so a failed
-			// analysis writes the full suite in both forms.
+			// analysis writes the full suite in every form.
 			full := &gotia.Plan{Patterns: patterns, Full: &gotia.FullSuite{Reason: fmt.Sprint(err)},
 				Packages: []gotia.PackagePlan{}, Files: []gotia.FileChange{}, Changed: []gotia.ChangedDecl{}}
-			if err := writeShardFiles(full, *jsonOut, *candidates, *dir, buildFlags); err != nil {
+			if err := out.write(full, *dir, buildFlags); err != nil {
 				fmt.Fprintf(os.Stderr, "gotia: %v\n", err)
 				return nil, 1
 			}
@@ -256,7 +283,7 @@ func planLines(name string, args []string) (p *planned, status int) {
 	if err != nil {
 		return fail(err)
 	}
-	if err := writeShardFiles(plan, *jsonOut, *candidates, *dir, buildFlags); err != nil {
+	if err := out.write(plan, *dir, buildFlags); err != nil {
 		return fail(err)
 	}
 	if !*quiet {
@@ -265,46 +292,76 @@ func planLines(name string, args []string) (p *planned, status int) {
 	return &planned{plan.Lines(*perPackage), *dir, buildFlags}, 0
 }
 
-// writeShardFiles writes the JSON plan and the candidates file of a plan,
-// each when its name is set.
-func writeShardFiles(plan *gotia.Plan, jsonOut, candidates, dir string, buildFlags []string) error {
-	if jsonOut != "" {
+// planFiles are the files that `gotia plan` writes beside the lines it
+// prints.
+type planFiles struct {
+	json, candidates, githubOutput string
+	sharding                       sharding
+}
+
+// write writes each file whose name is set: the JSON plan, the candidates
+// file and then the step outputs, so that a workflow that reads the outputs
+// finds the files they describe.
+func (o planFiles) write(plan *gotia.Plan, dir string, buildFlags []string) error {
+	if o.json != "" {
 		data, err := json.Marshal(plan, json.Deterministic(true), jsontext.WithIndent("  "))
 		if err == nil {
-			err = os.WriteFile(jsonOut, append(data, '\n'), 0o644)
+			err = os.WriteFile(o.json, append(data, '\n'), 0o644)
 		}
 		if err != nil {
 			return err
 		}
 	}
-	if candidates == "" {
+	// Listing the candidates of a full-suite plan runs the go command, so
+	// it happens only for a file that needs them.
+	var pkgs []string
+	if o.candidates != "" || o.sharding.limit > 0 {
+		pkgs = candidatePackages(plan, dir, buildFlags)
+	}
+	if o.candidates != "" {
+		var buf bytes.Buffer
+		for _, p := range pkgs {
+			buf.WriteString(p + "\n")
+		}
+		if err := os.WriteFile(o.candidates, buf.Bytes(), 0o644); err != nil {
+			return err
+		}
+	}
+	if o.githubOutput == "" {
 		return nil
 	}
-	var pkgs []string
+	lines, notes, err := stepOutputs(plan, pkgs, o.sharding)
+	if err != nil {
+		return err
+	}
+	for _, note := range notes {
+		fmt.Fprintln(os.Stderr, "gotia: "+note)
+	}
+	return appendOutputs(o.githubOutput, lines)
+}
+
+// candidatePackages lists the packages to split across shards: the
+// packages of the plan, or every package of the patterns when the plan is
+// the full suite.
+func candidatePackages(plan *gotia.Plan, dir string, buildFlags []string) []string {
 	if plan.Full == nil {
-		for _, p := range plan.Packages {
-			pkgs = append(pkgs, p.Package)
+		pkgs := make([]string, len(plan.Packages))
+		for i, p := range plan.Packages {
+			pkgs[i] = p.Package
 		}
-	} else {
-		// Every package of the patterns is a candidate. If they cannot be
-		// listed, the patterns themselves are: whichever shard is given
-		// them runs the full suite.
-		cmd := exec.Command("go", slices.Concat([]string{"list"}, buildFlags, []string{"--"}, plan.Patterns)...)
-		cmd.Dir = dir
-		cmd.Stderr = os.Stderr
-		out, err := cmd.Output()
-		if err == nil {
-			pkgs = strings.Fields(string(out))
-		} else {
-			fmt.Fprintf(os.Stderr, "gotia: go list: %v; the patterns are the only candidate\n", err)
-			pkgs = []string{strings.Join(plan.Patterns, " ")}
-		}
+		return pkgs
 	}
-	var buf bytes.Buffer
-	for _, p := range pkgs {
-		buf.WriteString(p + "\n")
+	// If the packages cannot be listed, the patterns themselves are the
+	// only candidate: whichever shard is given them runs the full suite.
+	cmd := exec.Command("go", slices.Concat([]string{"list"}, buildFlags, []string{"--"}, plan.Patterns)...)
+	cmd.Dir = dir
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gotia: go list: %v; the patterns are the only candidate\n", err)
+		return []string{strings.Join(plan.Patterns, " ")}
 	}
-	return os.WriteFile(candidates, buf.Bytes(), 0o644)
+	return strings.Fields(string(out))
 }
 
 func runShard(args []string) int {
@@ -312,11 +369,12 @@ func runShard(args []string) int {
 	planFile := fs.String("plan", "", "plan written by 'gotia plan --json'")
 	pkgFile := fs.String("packages", "-", "the packages of this shard, one per line, such as the output of 'depot tests split'; - reads standard input")
 	perPackage := fs.Bool("per-package", false, "one go test invocation per package, with exactly its tests")
+	strict := fs.Bool("strict", false, "fail when a package of the shard is not in the plan, instead of leaving it out;\nfor shards that split the candidates file of the plan")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *planFile == "" {
-		fmt.Fprintln(os.Stderr, "gotia: usage: gotia shard --plan plan.json [--packages FILE] [command...]")
+		fmt.Fprintln(os.Stderr, "gotia: usage: gotia shard --plan plan.json [--packages FILE] [--strict] [command...]")
 		return 2
 	}
 	fail := func(err error) int {
@@ -360,6 +418,13 @@ Pipe in the packages of this shard, one per line, or name a file that holds them
 	if err := sc.Err(); err != nil {
 		return fail(err)
 	}
+	if missing := plan.Unplanned(pkgs); *strict && len(missing) > 0 {
+		// Nothing runs: a shard that ran the rest would report the tests
+		// of these packages as passed.
+		shown := missing[:min(len(missing), 5)]
+		return fail(fmt.Errorf("%d of the %d packages of this shard are not in the plan, so their tests would not run: %s",
+			len(missing), len(pkgs), strings.Join(shown, " ")))
+	}
 	lines := plan.Shard(pkgs).Lines(*perPackage)
 	if fs.NArg() == 0 {
 		for _, line := range lines {
@@ -393,6 +458,45 @@ func runLines(command, lines []string, dir string) (status int, err error) {
 		}
 	}
 	return status, nil
+}
+
+func runReport(args []string) int {
+	fs := flag.NewFlagSet("report", flag.ContinueOnError)
+	planFile := fs.String("plan", "", "plan written by 'gotia plan --json'")
+	asJSON := fs.Bool("json", false, "print the title, summary and text of a GitHub check run as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *planFile == "" || fs.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "gotia: usage: gotia report --plan plan.json [--json]")
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(os.Stderr, "gotia: report: %v\n", err)
+		return 2
+	}
+	data, err := os.ReadFile(*planFile)
+	if err != nil {
+		return fail(err)
+	}
+	var plan gotia.Plan
+	if err := json.Unmarshal(data, &plan); err != nil {
+		return fail(fmt.Errorf("%s: %w", *planFile, err))
+	}
+	rep := plan.Report()
+	if *asJSON {
+		data, err := json.Marshal(rep, jsontext.WithIndent("  "))
+		if err != nil {
+			return fail(err)
+		}
+		os.Stdout.Write(append(data, '\n'))
+		return 0
+	}
+	fmt.Printf("### %s\n\n%s\n", rep.Title, rep.Summary)
+	if rep.Text != "" {
+		fmt.Printf("\n<details><summary>Changes and selected tests</summary>\n\n%s\n\n</details>\n", rep.Text)
+	}
+	return 0
 }
 
 func runVerify(args []string) int {
