@@ -16,7 +16,8 @@ inputs:
       A commit at which the tests of the change passed, such as the commit
       that the last passing run of the pull request tested. The plan then
       leaves out the tests that the change since that commit cannot affect.
-      The action fetches the commit when the checkout does not have it.
+      Set to last-passing to find the last successful run of this workflow
+      and job for the pull request. The action fetches missing commits.
     default: ''
   packages:
     description: Package patterns whose tests are candidates, separated by spaces.
@@ -118,13 +119,48 @@ runs:
         key: gotia-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
         restore-keys: gotia-${{ runner.os }}-
 
+    - name: Find last passing checkout
+      id: since
+      if: inputs.since == 'last-passing' && github.event_name == 'pull_request'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        JOB: ${{ github.job }}
+        MATRIX_INDEX: ${{ strategy.job-index || 0 }}
+      run: |
+        name="gotia-pr-$PR_NUMBER-$JOB-$MATRIX_INDEX"
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+        since=$(bash "$GITHUB_ACTION_PATH/scripts/last-passing.sh" "$name") || {
+          echo "::warning::Could not find the last passing checkout; planning the whole change. Check actions: read permission."
+          since=''
+        }
+        echo "revision=$since" >> "$GITHUB_OUTPUT"
+        # A commit identifies the tested tree only when the checkout is clean
+        # and matches the commit GitHub assigned to this workflow run.
+        if [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] && [ -z "$(git status --porcelain --untracked-files=all)" ]; then
+          mkdir -p "$RUNNER_TEMP/gotia-checkout"
+          git rev-parse HEAD > "$RUNNER_TEMP/gotia-checkout/checkout-sha"
+          echo 'record=true' >> "$GITHUB_OUTPUT"
+        else
+          echo '::warning::The checkout differs from the workflow commit or has uncommitted files; this run cannot be used as a last-passing baseline.'
+        fi
+
+    - name: Record checkout for later runs
+      if: steps.since.outputs.record == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.since.outputs.name }}
+        path: ${{ runner.temp }}/gotia-checkout/checkout-sha
+
     - name: Plan
       id: plan
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
         BASE: ${{ inputs.base }}
-        SINCE: ${{ inputs.since }}
+        SINCE: ${{ inputs.since == 'last-passing' && steps.since.outputs.revision || inputs.since }}
         PACKAGES: ${{ inputs.packages }}
         STRICT: ${{ inputs.strict }}
         SHARDS: ${{ inputs.shards }}
@@ -137,6 +173,8 @@ runs:
         out="$RUNNER_TEMP/gotia"
         gotia="$out/bin/gotia"
         rm -f "$out/plan.json" "$out/candidates.txt"
+        # The lookup can be empty on the first run or outside pull requests.
+        [ "$SINCE" = last-passing ] && SINCE=''
 
         read -ra extra <<< "$PLAN_FLAGS"
         read -ra patterns <<< "$PACKAGES"

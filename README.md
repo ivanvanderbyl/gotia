@@ -343,10 +343,48 @@ to the job summary.
 - **Events:** `base` defaults to the base commit of a pull request. On other
   events, such as a push, the plan is the full suite unless you set `base`.
 
+To narrow a pull request plan to changes since its last passing push, set
+`since: last-passing` and give the workflow `actions: read` permission:
+
+```yaml
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: ivanvanderbyl/gotia@v0.1.0
+        with:
+          since: last-passing
+          test: true
+```
+
+The action records the checked-out commit in a workflow artifact and looks
+for it in the latest 100 successful pull request runs of the same workflow
+and job. It uses the pull request number and matrix job index to match runs.
+The first run, a missing or expired artifact, an API error, and other events
+use the whole change against `base`. A checkout with uncommitted files or a
+commit other than `github.sha` is not recorded for a later run. The action
+needs `gh` and `unzip` on the runner for this lookup.
+
+Use this option only when a successful workflow run means the same tests,
+packages, build tags, and matrix configuration passed. The target branch
+must also pass its tests. If the test configuration changes, run the whole
+change before relying on a passing run. The action uses the checked-out
+merge commit rather than the pull request head, so base-branch changes are
+included in the comparison. Do not call the action more than once with
+`last-passing` in the same job: each call would use the same artifact name.
+
 | Input | Default | Meaning |
 |---|---|---|
 | `base` | the pull request's base commit | Revision to compare with. Without one, the plan is the full suite. |
-| `since` | | A commit at which the tests of the change passed. The plan then leaves out the tests that the change since that commit cannot affect. |
+| `since` | | A passing commit, or `last-passing` to find a previous successful pull request run. Without one, the plan covers the whole change against `base`. |
 | `packages` | `./...` | Package patterns, separated by spaces. |
 | `working-directory` | `.` | Where the go command runs. |
 | `strict` | `false` | Fail the step when the analysis fails. |
