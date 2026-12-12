@@ -18,7 +18,7 @@ import (
 // Include the result slot (a value and an error can come from the same call),
 // field projections, constants and operators. Hash the expression so reports
 // do not copy test data. This is a local slice, not alias analysis.
-func assertionKey(expr ast.Expr, fields map[*ast.SelectorExpr]bool) string {
+func assertionKey(expr ast.Expr, fields map[ast.Expr]bool) string {
 	memo := map[ast.Expr]string{}
 	var shape func(ast.Expr) string
 	shape = func(e ast.Expr) string {
@@ -30,6 +30,9 @@ func assertionKey(expr ast.Expr, fields map[*ast.SelectorExpr]bool) string {
 		case *ast.ParenExpr:
 			return shape(x.X)
 		case *ast.Ident:
+			if rangeVariable(x) {
+				fields[x] = true
+			}
 			if value, slot := definition(x); value != nil {
 				key := shape(value)
 				if slot >= 0 {
@@ -41,6 +44,7 @@ func assertionKey(expr ast.Expr, fields map[*ast.SelectorExpr]bool) string {
 		case *ast.SelectorExpr:
 			if id, ok := x.X.(*ast.Ident); ok && rangeVariable(id) {
 				fields[x] = true
+				fields[id] = true
 				text = "row " + x.Sel.Name
 			} else {
 				text = "select " + shape(x.X) + "." + x.Sel.Name
@@ -69,6 +73,8 @@ func assertionKey(expr ast.Expr, fields map[*ast.SelectorExpr]bool) string {
 			text = shape(x.X) + x.Op.String() + shape(x.Y)
 		case *ast.UnaryExpr:
 			text = x.Op.String() + shape(x.X)
+		case *ast.StarExpr:
+			text = "*" + shape(x.X)
 		case *ast.IndexExpr:
 			text = shape(x.X) + "[" + shape(x.Index) + "]"
 		default:
@@ -156,7 +162,9 @@ func failureBlock(b *ast.BlockStmt) bool {
 // Locate conventional checks. Record a hit only if the check was reached,
 // rather than assigning every assertion in a table to every row.
 func (in *instrumented) checks(a *flowIndex) {
-	fields := map[*ast.SelectorExpr]bool{}
+	fields := map[ast.Expr]bool{}
+	subtests := map[*ast.RangeStmt][]*ast.BlockStmt{}
+	names := map[ast.Node]bool{}
 	marker := func(e ast.Expr, stack []ast.Node) *probe {
 		assertionKey(e, fields)
 		p := in.newProbe(probe{kind: "assert", line: in.lineOf(e.Pos())})
@@ -170,6 +178,9 @@ func (in *instrumented) checks(a *flowIndex) {
 		return p
 	}
 	ast.PreorderStack(in.file, nil, func(n ast.Node, stack []ast.Node) bool {
+		if names[n] {
+			return false
+		}
 		switch x := n.(type) {
 		case *ast.CallExpr:
 			// Record roots from actual testing calls only. A user method
@@ -185,7 +196,19 @@ func (in *instrumented) checks(a *flowIndex) {
 			// Table columns passed to helpers can reach a check in another file.
 			if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
 				switch sel.Sel.Name {
-				case "Run", "Log", "Logf", "Error", "Errorf", "Fatal", "Fatalf", "Skip", "Skipf":
+				case "Run":
+					if len(x.Args) == 2 {
+						if fn, ok := x.Args[1].(*ast.FuncLit); ok {
+							names[x.Args[0]] = true
+							for _, ancestor := range stack {
+								if loop, ok := ancestor.(*ast.RangeStmt); ok {
+									subtests[loop] = append(subtests[loop], fn.Body)
+								}
+							}
+						}
+					}
+					return true
+				case "Log", "Logf", "Error", "Errorf", "Fatal", "Fatalf", "Skip", "Skipf":
 					return true
 				}
 			}
@@ -229,61 +252,97 @@ func (in *instrumented) checks(a *flowIndex) {
 
 	// Group reads by dynamic iteration. Two loops can exercise identical
 	// columns while pairing inputs with different expected values.
-	rows := map[*ast.Object]string{}
+	rows := map[*ast.RangeStmt]string{}
 	loops := map[*ast.Object]*ast.RangeStmt{}
 	ast.PreorderStack(in.file, nil, func(n ast.Node, stack []ast.Node) bool {
-		if loop, ok := n.(*ast.RangeStmt); ok {
-			for _, v := range []ast.Expr{loop.Key, loop.Value} {
-				if id, ok := v.(*ast.Ident); ok && rangeVariable(id) {
-					loops[id.Obj] = loop
+		var id *ast.Ident
+		var read ast.Expr
+		var label string
+		switch x := n.(type) {
+		case *ast.RangeStmt:
+			for _, v := range []ast.Expr{x.Key, x.Value} {
+				if v, ok := v.(*ast.Ident); ok && rangeVariable(v) {
+					loops[v.Obj] = x
 				}
 			}
-		}
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok {
 			return true
-		}
-		id, ok := sel.X.(*ast.Ident)
-		if !ok || loops[id.Obj] == nil || !fields[sel] {
-			return true
-		}
-		var read ast.Expr = sel
-		if u, ok := stack[len(stack)-1].(*ast.UnaryExpr); ok && u.Op == token.AND {
-			// Preserve addressability. Probe the pointer expression once,
-			// including fields passed via an options struct.
-			read = u
-		}
-		switch parent := stack[len(stack)-1].(type) {
-		case *ast.BinaryExpr, *ast.KeyValueExpr, *ast.CompositeLit:
-		case *ast.UnaryExpr:
-			if read == sel {
+		case *ast.SelectorExpr:
+			if !fields[x] || a.methods[x] {
 				return true
 			}
-		case *ast.CallExpr:
-			if parent.Fun == sel {
+			id, _ = x.X.(*ast.Ident)
+			read, label = x, x.Sel.Name
+		case *ast.Ident:
+			if !fields[x] {
 				return true
 			}
-		case *ast.AssignStmt:
-			if sel.Pos() < parent.TokPos {
+			// A struct column is captured separately. A method, however,
+			// consumes the receiver itself, not the bound function value.
+			if sel, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && !a.methods[sel] {
 				return true
+			}
+			// Avoid instrumenting arbitrary counters in tight setup loops.
+			if len(subtests[loops[x.Obj]]) == 0 && !a.tables[loops[x.Obj]] {
+				return true
+			}
+			id, read = x, x
+			label = "$value"
+			if loop := loops[id.Obj]; loop != nil {
+				if key, ok := loop.Key.(*ast.Ident); ok && key.Obj == id.Obj {
+					label = "$key"
+				}
 			}
 		default:
 			return true
 		}
-		// Address-taken fields have a debug reference for the unary
-		// expression, not necessarily one for the selector itself.
-		if value := a.refs[read]; value != nil {
-			a.rows[value] = sel.Sel.Name
+		if id == nil || loops[id.Obj] == nil {
+			return true
 		}
-		p := in.newProbe(probe{kind: "field", line: in.lineOf(sel.Pos()), expr: sel.Sel.Name})
-		row := rows[id.Obj]
+		loop := loops[id.Obj]
+		// Wrap an addressable receiver via its original pointer. Passing
+		// a copy to a pointer method would silently discard its writes.
+		addressable := false
+		switch parent := stack[len(stack)-1].(type) {
+		case *ast.SelectorExpr:
+			addressable = true
+		case *ast.UnaryExpr:
+			if parent.Op == token.AND {
+				read = parent
+			}
+		case *ast.AssignStmt:
+			if read.Pos() < parent.TokPos {
+				return true
+			}
+		case *ast.RangeStmt:
+			if read != parent.X {
+				return true
+			}
+		case *ast.IncDecStmt:
+			return true
+		case *ast.IndexExpr, *ast.SliceExpr, *ast.ParenExpr:
+			addressable = true
+		}
+		p := in.newProbe(probe{kind: "field", line: in.lineOf(read.Pos()), expr: label})
+		if value := a.refs[read]; value != nil {
+			a.rows[value] = rowInput{label, p.id}
+		}
+		row := rows[loop]
 		if row == "" {
 			row = fmt.Sprintf("gotiaIteration%d", p.id)
-			rows[id.Obj] = row
-			in.insert(p.id, loops[id.Obj].Body.Lbrace+1, fmt.Sprintf(" %s:=gotiaNextRow(%d); ", row, p.id), false)
+			rows[loop] = row
+			// A filtered test still evaluates every subtest name and setup.
+			// Bind precomputed values only to the iterations actually selected.
+			for _, body := range subtests[loop] {
+				in.insert(p.id, body.Lbrace+1, fmt.Sprintf(" gotiaSelectRow(%d,%s); ", p.id, row), false)
+			}
+			in.insert(p.id, loop.Body.Lbrace+1, fmt.Sprintf(" %s:=gotiaNextRow(%d); ", row, p.id), false)
 		}
-		in.insert(p.id, read.Pos(), fmt.Sprintf("gotiaField(%d, %s, ", p.id, row), false)
-		in.insert(p.id, read.End(), ")", true)
+		open, close := fmt.Sprintf("gotiaField(%d, %s, ", p.id, row), ")"
+		if addressable {
+			open, close = "(*"+open+"&", "))"
+		}
+		in.insert(p.id, read.Pos(), open, false)
+		in.insert(p.id, read.End(), close, true)
 		return true
 	})
 }
@@ -368,9 +427,27 @@ func gotiaNextRow(scope int) string {
     return gotiaStrconv.Itoa(scope)+"."+gotiaStrconv.FormatUint(gotiaRowCounter.Add(1),10)
 }
 
+func gotiaSelectRow(id int, row string) {
+    if gotiaOS.Getenv("GOTIA_PROBE_OUT")==""{return}
+    gotiaHit(id)
+    gotiaMu.Lock()
+    defer gotiaMu.Unlock()
+    if gotiaOut!=nil{gotiaOut.WriteString("r"+row+"\n")}
+}
+
+var gotiaReadCount gotiaAtomic.Uint64
 func gotiaField[T any](id int, row string, value T) T {
     if gotiaOS.Getenv("GOTIA_PROBE_OUT")==""{return value}
     gotiaHit(id)
+    reads:=gotiaReadCount.Add(1)
+    if reads>8192 {
+        if reads==8193 {
+            gotiaMu.Lock()
+            if gotiaOut!=nil{gotiaOut.WriteString("overflow\n")}
+            gotiaMu.Unlock()
+        }
+        return value
+    }
     remaining:=4096
     digest:=gotiaDigest(gotiaReflect.ValueOf(value),16,&remaining)
     if digest==""{digest="unknown"}

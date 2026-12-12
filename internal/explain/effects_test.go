@@ -174,7 +174,8 @@ func TestPlannerDependencies(t *testing.T) {
 		if site.fn == nil || site.fn.Parent() == nil || site.fn.Parent().Name() != "TestPlan" {
 			continue
 		}
-		key, sources, issues := a.analyse(id, "")
+		flow := a.analyse(id, "")
+		key, sources, issues := flow.key, flow.sources, flow.issues
 		if len(issues) != 0 {
 			t.Errorf("%s: %v", tr.locations[id], issues)
 		}

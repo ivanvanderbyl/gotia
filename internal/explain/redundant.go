@@ -154,7 +154,13 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 			return r, err
 		}
 		r.hits = map[int]bool{}
-		rows := map[string][]string{}
+		type binding struct {
+			id   int
+			hash string
+		}
+		rows := map[string][]binding{}
+		selected := map[string]bool{}
+		scopes := map[string]bool{}
 		r.contexts = map[int][]string{}
 		for _, s := range strings.Fields(string(data)) {
 			if strings.HasPrefix(s, "a") {
@@ -173,6 +179,15 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 				r.contexts[id] = append(r.contexts[id], strings.Join(frames[1:], "\x00"))
 				continue
 			}
+			if s == "overflow" {
+				r.unsupported = true
+				continue
+			}
+			if row, ok := strings.CutPrefix(s, "r"); ok {
+				scope, _, _ := strings.Cut(row, ".")
+				selected[row], scopes[scope] = true, true
+				continue
+			}
 			if strings.HasPrefix(s, "v") {
 				probeID, hash, ok := strings.Cut(s[1:], "=")
 				id, row, hasRow := strings.Cut(probeID, ":")
@@ -180,23 +195,35 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 				if !ok || !hasRow || err != nil || k < 0 || k >= len(tr.probes) || tr.probes[k].kind != "field" {
 					return r, fmt.Errorf("invalid field probe %q", s)
 				}
-				if hash == "unknown" {
-					r.unsupported = true
-				}
-				field := tr.probes[k].expr + "=" + hash
-				r.fields = append(r.fields, field)
-				rows[row] = append(rows[row], field)
+				rows[row] = append(rows[row], binding{k, hash})
 				continue
 			}
 			k, err := strconv.Atoi(s)
 			if err != nil || k < 0 || k >= len(tr.probes)*outcomeSlots {
 				return r, fmt.Errorf("invalid probe output %q", s)
 			}
-			r.hits[k] = true
+			// A field counts as observed only when the selected
+			// iteration emitted its actual digest.
+			if tr.probes[k/outcomeSlots].kind != "field" {
+				r.hits[k] = true
+			}
 		}
 		// Row IDs are process-local. Persist only sorted sets of bindings,
 		// independent of scheduling, table order or probe numbering.
-		for _, entries := range rows {
+		for row, bindings := range rows {
+			scope, _, _ := strings.Cut(row, ".")
+			if scopes[scope] && !selected[row] {
+				continue
+			}
+			entries := make([]string, 0, len(bindings))
+			for _, b := range bindings {
+				if b.hash == "unknown" {
+					r.unsupported = true
+				}
+				r.hits[b.id*outcomeSlots] = true
+				entries = append(entries, tr.probes[b.id].expr+"="+b.hash)
+			}
+			r.fields = append(r.fields, entries...)
 			slices.Sort(entries)
 			entries = slices.Compact(entries)
 			if len(entries) > 1 {

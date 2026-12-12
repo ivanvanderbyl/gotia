@@ -181,10 +181,19 @@ func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) [
 			}
 			slices.Sort(contexts[p.id])
 			for _, context := range contexts[p.id] {
-				hash, sources, issues := tr.flow.analyse(p.id, context)
-				c.Assertions = append(c.Assertions, hash)
-				c.Checks = append(c.Checks, loc+" "+hash)
-				tr.recordFlow(c, loc, hash, sources, issues)
+				flow := tr.flow.analyse(p.id, context)
+				issues := flow.issues
+				// Flow summaries are cached across cases. Validate their dynamic
+				// inputs separately for every execution, including short circuits.
+				for _, id := range flow.inputs {
+					if id < 0 || !seen[id*outcomeSlots] {
+						issues = append(slices.Clone(issues), "unobserved table input")
+						break
+					}
+				}
+				c.Assertions = append(c.Assertions, flow.key)
+				c.Checks = append(c.Checks, loc+" "+flow.key)
+				tr.recordFlow(c, loc, flow.key, flow.sources, issues)
 			}
 		case kindEntry:
 			c.Functions = append(c.Functions, loc)

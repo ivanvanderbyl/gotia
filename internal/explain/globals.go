@@ -33,7 +33,7 @@ func (a *flowIndex) indexGlobals(p *packages.Package) {
 					if !ok || obj.Exported() || !literalData(info, vs.Values[i], obj.Type()) {
 						continue
 					}
-					a.literals[obj] = assertionKey(vs.Values[i], map[*ast.SelectorExpr]bool{})
+					a.literals[obj] = assertionKey(vs.Values[i], map[ast.Expr]bool{})
 				}
 			}
 		}

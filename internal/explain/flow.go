@@ -28,7 +28,9 @@ type flowIndex struct {
 	refs            map[ast.Expr]ssa.Value
 	constants       map[ast.Expr]*ssa.Const
 	literals        map[*types.Var]string
-	rows            map[ssa.Value]string
+	tables          map[*ast.RangeStmt]bool
+	methods         map[*ast.SelectorExpr]bool
+	rows            map[ssa.Value]rowInput
 	calls           map[string][]ssa.CallInstruction
 	sites           map[int]sink
 	deps            map[string]string
@@ -37,11 +39,16 @@ type flowIndex struct {
 	effects         map[*ssa.Function]libraryEffect
 	universeEscapes bool
 }
+type rowInput struct {
+	name  string
+	probe int
+}
 type flowContext struct {
 	id    int
 	stack string
 }
 type flowResult struct {
+	inputs          []int
 	key             string
 	sources, issues []string
 }
@@ -91,11 +98,17 @@ func loadFlow(dir, path string, flags []string) (*flowIndex, error) {
 		cache: map[flowContext]flowResult{}, literals: map[*types.Var]string{},
 		constants: map[ast.Expr]*ssa.Const{}, files: map[string]*ast.File{},
 		owners: map[ast.Node]*ssa.Function{}, refs: map[ast.Expr]ssa.Value{},
-		rows: map[ssa.Value]string{}, calls: map[string][]ssa.CallInstruction{},
+		tables: map[*ast.RangeStmt]bool{}, methods: map[*ast.SelectorExpr]bool{},
+		rows: map[ssa.Value]rowInput{}, calls: map[string][]ssa.CallInstruction{},
 		sites: map[int]sink{}, deps: map[string]string{},
 	}
 	for _, p := range local {
 		a.indexGlobals(p)
+		for sel, selection := range p.TypesInfo.Selections {
+			if selection.Kind() == types.MethodVal {
+				a.methods[sel] = true
+			}
+		}
 		for e, t := range p.TypesInfo.Types {
 			if t.Value != nil {
 				a.constants[e] = ssa.NewConst(t.Value, t.Type)
@@ -104,6 +117,18 @@ func loadFlow(dir, path string, flags []string) (*flowIndex, error) {
 		for _, file := range p.Syntax {
 			name := prog.Fset.PositionFor(file.Pos(), false).Filename
 			a.files[name] = file
+			if strings.HasSuffix(name, "_test.go") {
+				for node := range ast.Preorder(file) {
+					if loop, ok := node.(*ast.RangeStmt); ok {
+						if typ := p.TypesInfo.TypeOf(loop.X); typ != nil {
+							switch typ.Underlying().(type) {
+							case *types.Array, *types.Slice, *types.Map:
+								a.tables[loop] = true
+							}
+						}
+					}
+				}
+			}
 			if p.PkgPath != path && p.PkgPath != path+"_test" {
 				for _, imp := range file.Imports {
 					if imp.Path.Value == "\"testing\"" || strings.Contains(imp.Path.Value, "/testify/") {
@@ -139,9 +164,10 @@ func (a *flowIndex) index(fn *ssa.Function) {
 			switch i := ins.(type) {
 			case *ssa.DebugRef:
 				a.refs[i.Expr] = i.X
-				if s, ok := i.Expr.(*ast.SelectorExpr); ok {
+				if s, ok := i.Expr.(*ast.SelectorExpr); ok && !a.methods[s] {
 					if id, ok := s.X.(*ast.Ident); ok && rangeVariable(id) {
-						a.rows[i.X] = s.Sel.Name
+						// A row shortcut is valid only after installing a value probe.
+						a.rows[i.X] = rowInput{s.Sel.Name, -1}
 					}
 				}
 			case ssa.CallInstruction:
@@ -247,6 +273,7 @@ type sliceFlow struct {
 	memo            map[node]string
 	active          map[node]bool
 	sources, issues map[string]bool
+	inputs          map[int]bool
 	steps           int
 	applied         map[application]string
 }
@@ -283,22 +310,25 @@ func (s *sliceFlow) caller(fn *ssa.Function, stack []string) *frame {
 	return bind(fn, match, s.caller(match.Parent(), stack[1:]))
 }
 
-func (a *flowIndex) analyse(id int, context string) (string, []string, []string) {
+func (a *flowIndex) analyse(id int, context string) flowResult {
 	k := flowContext{id, context}
 	if r, ok := a.cache[k]; ok {
-		return r.key, r.sources, r.issues
+		return r
 	}
 	var stack []string
 	if context != "" {
 		stack = strings.Split(context, "\x00")
 	}
-	s := &sliceFlow{flowIndex: a, memo: map[node]string{}, active: map[node]bool{}, sources: map[string]bool{}, issues: map[string]bool{}}
+	s := &sliceFlow{flowIndex: a, inputs: map[int]bool{}, memo: map[node]string{}, active: map[node]bool{}, sources: map[string]bool{}, issues: map[string]bool{}}
 	site := a.sites[id]
 	f := s.caller(site.fn, stack)
 	key := s.expr(site.expr, f)
-	r := flowResult{key, slices.Sorted(maps.Keys(s.sources)), slices.Sorted(maps.Keys(s.issues))}
+	r := flowResult{
+		key: key, inputs: slices.Sorted(maps.Keys(s.inputs)),
+		sources: slices.Sorted(maps.Keys(s.sources)), issues: slices.Sorted(maps.Keys(s.issues)),
+	}
 	a.cache[k] = r
-	return r.key, r.sources, r.issues
+	return r
 }
 
 // Conditions can be compiled directly into control-flow edges (&&, !).
@@ -319,7 +349,7 @@ func (s *sliceFlow) expr(e ast.Expr, f *frame) string {
 	}
 	switch x := e.(type) {
 	case *ast.CallExpr:
-		args := []string{assertionKey(x.Fun, map[*ast.SelectorExpr]bool{})}
+		args := []string{assertionKey(x.Fun, map[ast.Expr]bool{})}
 		for _, arg := range x.Args {
 			args = append(args, s.expr(arg, f))
 		}
@@ -328,7 +358,7 @@ func (s *sliceFlow) expr(e ast.Expr, f *frame) string {
 	default:
 		s.issues["missing SSA expression"] = true
 	}
-	return assertionKey(e, map[*ast.SelectorExpr]bool{})
+	return assertionKey(e, map[ast.Expr]bool{})
 }
 
 func (s *sliceFlow) value(n node) string {
@@ -336,8 +366,9 @@ func (s *sliceFlow) value(n node) string {
 	if n.v == nil {
 		return "nil"
 	}
-	if name := s.rows[n.v]; name != "" {
-		return digest("row", name)
+	if input, ok := s.rows[n.v]; ok {
+		s.inputs[input.probe] = true
+		return digest("row", input.name)
 	}
 	// Constants and package objects are independent of the calling context.
 	switch n.v.(type) {

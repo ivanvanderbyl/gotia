@@ -222,3 +222,107 @@ func TestOpaque(t *testing.T){
 		}
 	}
 }
+
+func TestRangeInputs(t *testing.T) {
+	dir := module(t, map[string]string{
+		"item.go": `package shop
+type Code string
+func (c Code) Valid() bool {switch c {case "a","b":return true};return false}
+type Item struct { Code Code }
+func (v *Item) Take() bool { ok:=v.Code.Valid();v.Code="";return ok }
+func Accept(s string) bool { return len(s)>0 }
+`,
+		"item_test.go": `package shop
+import "testing"
+func TestReceiver(t *testing.T){
+ for _,r:=range []struct{name string;code Code;want bool}{{"first","a",true},{"second","b",true},{"third","a",true}}{
+  t.Run(r.name,func(t *testing.T){t.Parallel(); if got:=r.code.Valid();got!=r.want{t.Fail()}})
+ }
+}
+func TestDirect(t *testing.T){
+ for _,code:=range []Code{"a","b","a"}{
+  t.Run(string(code),func(t *testing.T){if !code.Valid(){t.Fail()}})
+ }
+}
+func TestPointer(t *testing.T){
+ for _,r:=range []struct{item Item}{{Item{"a"}},{Item{"b"}}}{
+  t.Run(string(r.item.Code),func(t *testing.T){
+   if !r.item.Take(){t.Fail()}
+   if r.item.Code!=""{t.Fail()}
+  })
+ }
+}
+func TestMap(t *testing.T){
+ for key,want:=range map[string]bool{"x":true,"y":true}{
+  t.Run(key,func(t *testing.T){if Accept(key)!=want{t.Fail()}})
+ }
+}
+func TestValue(t *testing.T){
+ for name,s:=range map[string]string{"first":"x","second":"y","third":"x"}{
+  t.Run(name,func(t *testing.T){if !Accept(s){t.Fail()}})
+ }
+}
+func TestDeref(t *testing.T){
+ a,b:="a","b"
+ for _,r:=range []struct{value *string}{{&a},{&b}}{
+  t.Run(*r.value,func(t *testing.T){if !Accept(*r.value){t.Fail()}})
+ }
+}
+func TestSetup(t *testing.T){
+ for _,s:=range []string{"m","n"}{
+  ok:=Accept(s)
+  t.Run(s,func(t *testing.T){if !ok{t.Fail()}})
+ }
+}
+func TestShortCircuit(t *testing.T){
+ for _,r:=range []struct{name string;check bool;input string}{{"checked",true,"a"},{"skipped",false,"b"}}{
+  t.Run(r.name,func(t *testing.T){if r.check && !Accept(r.input){t.Fail()}})
+ }
+}
+func TestSlice(t *testing.T){
+ for _,s:=range []string{"x","y","x"}{
+  t.Run(s,func(t *testing.T){if !Accept(s){t.Fail()}})
+ }
+}
+`})
+	result, err := Redundant(RedundantOptions{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]Case{}
+	for _, c := range result.Packages[0].Cases {
+		cases[c.Name] = c
+		if c.Name == "TestShortCircuit/skipped" {
+			continue
+		}
+		if c.Status != "pass" || len(c.Fields) == 0 {
+			t.Errorf("missing input for %s: %s %v", c.Name, c.Status, c.FlowLimits)
+		}
+	}
+	if c := cases["TestShortCircuit/skipped"]; c.Status != incompleteFlow || !slices.Contains(c.FlowLimits, "unobserved table input") || c.CoveredBy != "" {
+		t.Errorf("accepted an unobserved column: %+v", c)
+	}
+	for _, pair := range [][2]string{
+		{"TestReceiver/first", "TestReceiver/second"},
+		{"TestPointer/a", "TestPointer/b"},
+		{"TestDirect/a", "TestDirect/b"},
+		{"TestMap/x", "TestMap/y"},
+		{"TestValue/first", "TestValue/second"},
+		{"TestSlice/x", "TestSlice/y"},
+		{"TestSetup/m", "TestSetup/n"},
+		{"TestDeref/a", "TestDeref/b"},
+	} {
+		a, b := cases[pair[0]], cases[pair[1]]
+		if a.Name == "" || b.Name == "" || slices.Equal(a.Fields, b.Fields) || b.CoveredBy == a.Name {
+			t.Errorf("indistinguishable %v: %v %v", pair, a.Fields, b.Fields)
+		}
+	}
+	for _, name := range []string{"TestReceiver/third", "TestDirect/a#01", "TestValue/third", "TestSlice/x#01"} {
+		if c := cases[name]; c.Class != "duplicate" {
+			t.Errorf("expected duplicate %s, got %s %v", name, c.Class, c.Fields)
+		}
+	}
+	if len(cases["TestMap/x"].Rows) != 1 {
+		t.Error("key and value should share one row")
+	}
+}

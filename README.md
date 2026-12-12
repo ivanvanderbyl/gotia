@@ -810,7 +810,14 @@ calls, shared writes and unsupported parameter types prevent this shortcut.
 For private literal globals, gotia checks uses across the package, including
 initialisers and tests, before treating data as read-only.
 
-For range tables, `table_values` holds bounded digests of observed fields.
+For range tables, `table_values` holds bounded digests of observed fields,
+including method receivers and directly used range bindings (`$key` and
+`$value`). For inline subtests, gotia associates values computed before
+`t.Run` with the iterations whose callbacks ran. A name used only to label
+a subtest contributes no input evidence. If the assertion depends on a
+table read that was never observed, gotia reports incomplete data flow.
+Cases exceeding 8,192 table reads are excluded from reduction proposals.
+
 `table_rows` preserves combinations of fields read in the same iteration.
 For example, rows (1, 3) and (2, 4) are distinguishable from (1, 4) and
 (2, 3), even though the column values match. Row order and repeated
