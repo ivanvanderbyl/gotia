@@ -4,7 +4,6 @@ package explain
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -14,79 +13,36 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// assertionKey follows local definitions back from a checked expression.
-// Include the result slot (a value and an error can come from the same call),
-// field projections, constants and operators. Hash the expression so reports
-// do not copy test data. This is a local slice, not alias analysis.
-func assertionKey(expr ast.Expr, fields map[ast.Expr]bool) string {
-	memo := map[ast.Expr]string{}
-	var shape func(ast.Expr) string
-	shape = func(e ast.Expr) string {
-		if key, ok := memo[e]; ok {
-			return key
+// SSA fingerprints the check. Syntax is needed only to locate probes,
+// including inputs behind a local alias, slice or type assertion.
+func tableReads(fields map[ast.Expr]bool, expr ast.Expr) {
+	var visit func(ast.Node) bool
+	visit = func(n ast.Node) bool {
+		e, ok := n.(ast.Expr)
+		if !ok {
+			return true
 		}
-		var text string
+		if fields[e] {
+			return false
+		}
 		switch x := e.(type) {
-		case *ast.ParenExpr:
-			return shape(x.X)
+		case *ast.FuncLit:
+			return false
 		case *ast.Ident:
-			if rangeVariable(x) {
-				fields[x] = true
+			if v := definition(x); v != nil {
+				ast.Inspect(v, visit)
 			}
-			if value, slot := definition(x); value != nil {
-				key := shape(value)
-				if slot >= 0 {
-					return fmt.Sprintf("slot%d:%s", slot, key)
-				}
-				return key
-			}
-			text = "name " + x.Name
-		case *ast.SelectorExpr:
-			if id, ok := x.X.(*ast.Ident); ok && rangeVariable(id) {
-				fields[x] = true
-				fields[id] = true
-				text = "row " + x.Sel.Name
-			} else {
-				text = "select " + shape(x.X) + "." + x.Sel.Name
-			}
-		case *ast.CallExpr:
-			args := make([]string, len(x.Args))
-			for i, arg := range x.Args {
-				args[i] = shape(arg)
-			}
-			text = "call " + shape(x.Fun) + "(" + strings.Join(args, ",") + ")"
-			if x.Ellipsis.IsValid() {
-				text += "..."
-			}
-		case *ast.CompositeLit:
-			var values []string
-			if x.Type != nil {
-				values = append(values, shape(x.Type))
-			}
-			for _, item := range x.Elts {
-				values = append(values, shape(item))
-			}
-			text = "literal " + strings.Join(values, ",")
-		case *ast.KeyValueExpr:
-			text = shape(x.Key) + ":" + shape(x.Value)
-		case *ast.BinaryExpr:
-			text = shape(x.X) + x.Op.String() + shape(x.Y)
-		case *ast.UnaryExpr:
-			text = x.Op.String() + shape(x.X)
-		case *ast.StarExpr:
-			text = "*" + shape(x.X)
-		case *ast.IndexExpr:
-			text = shape(x.X) + "[" + shape(x.Index) + "]"
-		default:
-			var buf bytes.Buffer
-			_ = format.Node(&buf, token.NewFileSet(), e)
-			text = buf.String()
 		}
-		key := fmt.Sprintf("%x", sha256.Sum256([]byte(text)))[:24]
-		memo[e] = key
-		return key
+		fields[e] = true
+		return true
 	}
-	return shape(expr)
+	ast.Inspect(expr, visit)
+}
+
+func syntaxKey(e ast.Expr) string {
+	var b bytes.Buffer
+	_ = format.Node(&b, token.NewFileSet(), e)
+	return digest(b.String())
 }
 
 func rangeVariable(id *ast.Ident) bool {
@@ -103,9 +59,9 @@ func rangeVariable(id *ast.Ident) bool {
 
 // Only follow initialisers preceding the use. Range bindings have a
 // synthetic declaration in go/parser and are handled at their selectors.
-func definition(id *ast.Ident) (ast.Expr, int) {
+func definition(id *ast.Ident) ast.Expr {
 	if id.Obj == nil || rangeVariable(id) {
-		return nil, -1
+		return nil
 	}
 	var rhs []ast.Expr
 	slot, count := -1, 0
@@ -126,15 +82,15 @@ func definition(id *ast.Ident) (ast.Expr, int) {
 		}
 	}
 	if slot < 0 || len(rhs) == 0 {
-		return nil, -1
+		return nil
 	}
 	if len(rhs) == 1 && count > 1 && rhs[0].End() < id.Pos() {
-		return rhs[0], slot
+		return rhs[0]
 	}
 	if slot < len(rhs) && rhs[slot].End() < id.Pos() {
-		return rhs[slot], -1
+		return rhs[slot]
 	}
-	return nil, -1
+	return nil
 }
 
 func failureBlock(b *ast.BlockStmt) bool {
@@ -166,7 +122,7 @@ func (in *instrumented) checks(a *flowIndex) {
 	subtests := map[*ast.RangeStmt][]*ast.BlockStmt{}
 	names := map[ast.Node]bool{}
 	marker := func(e ast.Expr, stack []ast.Node) *probe {
-		assertionKey(e, fields)
+		tableReads(fields, e)
 		p := in.newProbe(probe{kind: "assert", line: in.lineOf(e.Pos())})
 		var fn *ssa.Function
 		for _, node := range stack {
@@ -214,10 +170,16 @@ func (in *instrumented) checks(a *flowIndex) {
 			}
 			for _, arg := range x.Args {
 				if _, ok := arg.(*ast.FuncLit); !ok {
-					assertionKey(arg, fields)
+					tableReads(fields, arg)
 				}
 			}
+		case *ast.SwitchStmt:
+			if x.Tag != nil {
+				tableReads(fields, x.Tag)
+			}
 		case *ast.IfStmt:
+			// A row may select the assertion via a guard and early return.
+			tableReads(fields, x.Cond)
 			if failureBlock(x.Body) {
 				p := marker(x.Cond, stack)
 				in.insert(p.id, x.Cond.Pos(), fmt.Sprintf("gotiaCheck(%d, ", p.id), false)
@@ -273,7 +235,7 @@ func (in *instrumented) checks(a *flowIndex) {
 			id, _ = x.X.(*ast.Ident)
 			read, label = x, x.Sel.Name
 		case *ast.Ident:
-			if !fields[x] {
+			if !fields[x] || !rangeVariable(x) {
 				return true
 			}
 			// A struct column is captured separately. A method, however,

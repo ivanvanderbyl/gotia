@@ -13,7 +13,7 @@ import (
 func TestStatefulDependencies(t *testing.T) {
 	dir := module(t, map[string]string{
 		"model.go": `package shop
-import("bytes";"encoding/gob";"encoding/json";"crypto/sha256";"hash";"fmt";"strings";"sync";"go/types")
+import("io";"bytes";"encoding/gob";"encoding/json";"crypto/sha256";"hash";"fmt";"strings";"sync";"go/types")
 func digest(h hash.Hash) byte{return h.Sum(nil)[0]}
 func Hash(value string) byte{
  h:=sha256.New()
@@ -22,6 +22,8 @@ func Hash(value string) byte{
  emit(value)
  return digest(h)
 }
+func Copied(s string)byte{h:=sha256.New();io.Copy(h,bytes.NewBufferString(s));return h.Sum(nil)[0]}
+func Consumed(s string)byte{h:=sha256.New();r:=strings.NewReader(s);r.ReadByte();io.Copy(h,r);return h.Sum(nil)[0]}
 func Snapshot(value string, after bool)byte{
  h:=sha256.New()
  if !after{h.Write([]byte(value))}
@@ -88,6 +90,9 @@ func Replace(n int)int{
 `,
 		"model_test.go": `package shop
 import "testing"
+func TestCopiedA(t *testing.T){if int(Copied("a"))<0{t.Fail()}}
+func TestCopiedB(t *testing.T){if int(Copied("b"))<0{t.Fail()}}
+func TestConsumed(t *testing.T){if int(Consumed("a"))<0{t.Fail()}}
 func TestHashA(t *testing.T){if int(Hash("a"))<0{t.Fail()}}
 func TestHashB(t *testing.T){if int(Hash("b"))<0{t.Fail()}}
 func TestHashCopy(t *testing.T){if int(Hash("a"))<0{t.Fail()}}
@@ -127,7 +132,7 @@ func TestReplace(t *testing.T){if Replace(1)<=0{t.Fail()}}
 	for _, c := range r.Packages[0].Cases {
 		byName[c.Name] = c
 		switch c.Name {
-		case "TestEscape", "TestReplace", "TestUnjoined", "TestReassigned":
+		case "TestConsumed", "TestEscape", "TestReplace", "TestUnjoined", "TestReassigned":
 			if c.Status != incompleteFlow || len(c.FlowLimits) == 0 || c.CoveredBy != "" {
 				t.Errorf("expected incomplete: %+v", c)
 			}
@@ -137,10 +142,10 @@ func TestReplace(t *testing.T){if Replace(1)<=0{t.Fail()}}
 			}
 		}
 	}
-	if len(byName) != 22 || len(r.Packages[0].Cover) > 0 {
+	if len(byName) != 25 || len(r.Packages[0].Cover) > 0 {
 		t.Fatalf("unexpected cases or cover: %d", len(byName))
 	}
-	for name, source := range map[string]string{"Hash": "crypto/sha256.New Write", "Snapshot": "Sum snapshot", "Encode": "Encode write", "Decode": "Decode write", "Lookup": "go/types.Universe (lookup)", "Joined": "joined channel", "Captured": "shop.Captured$1", "Callback": "shop.newHandler callback"} {
+	for name, source := range map[string]string{"Copied": "io.Copy write", "Hash": "crypto/sha256.New Write", "Snapshot": "Sum snapshot", "Encode": "Encode write", "Decode": "Decode write", "Lookup": "go/types.Universe (lookup)", "Joined": "joined channel", "Captured": "shop.Captured$1", "Callback": "shop.newHandler callback"} {
 		a, b := byName["Test"+name+"A"], byName["Test"+name+"B"]
 		if slices.Equal(a.Assertions, b.Assertions) || !strings.Contains(strings.Join(a.Flows, " "), source) {
 			t.Errorf("%s: %+v %+v", name, a, b)

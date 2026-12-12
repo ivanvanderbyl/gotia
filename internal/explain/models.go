@@ -89,9 +89,8 @@ func storedField(ptr ssa.Value, field int, load *ssa.UnOp, f *frame) node {
 			return node{}
 		}
 		var store, whole *ssa.Store
-		for _, use := range *a.Referrers() {
+		for use := range uses(a) {
 			switch i := use.(type) {
-			case *ssa.DebugRef:
 			case *ssa.UnOp:
 				if i.Op != token.MUL {
 					return node{}
@@ -105,9 +104,8 @@ func storedField(ptr ssa.Value, field int, load *ssa.UnOp, f *frame) node {
 				if i.Field != field {
 					continue
 				}
-				for _, ref := range *i.Referrers() {
+				for ref := range uses(i) {
 					switch r := ref.(type) {
-					case *ssa.DebugRef:
 					case *ssa.UnOp:
 						if r.Op != token.MUL {
 							return node{}
@@ -236,8 +234,8 @@ func (s *sliceFlow) bufferEffect(n node, call ssa.CallInstruction, fn *ssa.Funct
 			return "", false
 		}
 		parts := []string{path, name}
-		for _, use := range *enc.Referrers() {
-			if _, ok := use.(*ssa.DebugRef); ok || !before(use) {
+		for use := range uses(enc) {
+			if !before(use) {
 				continue
 			}
 			write, ok := use.(*ssa.Call)
@@ -363,6 +361,12 @@ func (a *flowIndex) effectFor(fn *ssa.Function) (libraryEffect, bool) {
 	case "(*go/scanner.Scanner).Scan":
 		// Scan advances the cursor. Retain the position of each scan.
 		effect = libraryEffect{0, true}
+	// These operations inspect their container arguments.
+	case "fmt.Errorf", "fmt.Sprintf", "encoding/json.Marshal", "encoding/json/v2.Marshal", "slices.Concat", "slices.Values", "strings.Join", "strings.NewReader", "bytes.Equal", "bytes.Compare", "bytes.Contains",
+		"slices.Equal", "slices.EqualFunc", "slices.Contains", "slices.Index", "slices.Clone",
+		"maps.Equal", "maps.EqualFunc", "maps.Clone", "reflect.DeepEqual",
+		"path/filepath.Join", "path.Join", "os.ReadFile", "os.WriteFile",
+		"(*testing.common).Fatal", "(*testing.common).Fatalf", "(*testing.common).Error", "(*testing.common).Errorf", "encoding/hex.EncodeToString", "bytes.HasPrefix", "bytes.HasSuffix":
 	case "os/exec.Command", "os/exec.CommandContext":
 		// Constructor copies argument strings. The command's external
 		// execution and its output are still opaque.
@@ -374,7 +378,20 @@ func (a *flowIndex) effectFor(fn *ssa.Function) (libraryEffect, bool) {
 }
 
 func (s *sliceFlow) libraryWrite(n node, r ssa.CallInstruction, fn *ssa.Function, path string) (string, bool) {
+	if assertionOperand(fn, r.Common().Args, n.v) {
+		return "", true
+	}
 	e, ok := s.effectFor(fn)
+	name := ""
+	if b, builtin := r.Common().Value.(*ssa.Builtin); builtin {
+		switch b.Name() {
+		case "copy", "delete", "clear":
+			e, ok = libraryEffect{0, true}, true
+			name = b.Name()
+		}
+	} else if fn != nil {
+		name = fn.String()
+	}
 	if !ok {
 		return "", false
 	}
@@ -388,12 +405,35 @@ func (s *sliceFlow) libraryWrite(n node, r ssa.CallInstruction, fn *ssa.Function
 	if args[e.destination] != n.v {
 		return "", true
 	}
-	parts := []string{path, fn.String(), instructionOrder(r), s.guards(r.Block(), n.f)}
+	parts := []string{path, name, instructionOrder(r), s.guards(r.Block(), n.f)}
 	for i, arg := range args {
 		if i != e.destination {
 			parts = append(parts, s.value(node{arg, n.f}))
 		}
 	}
-	s.sources[fn.String()+" write"] = true
+	s.sources[name+" write"] = true
 	return digest(parts...), true
+}
+
+// Only the data operands of successful, non-callback Testify predicates
+// are observations. Never exempt the testing object, ErrorAs destinations,
+// custom comparators or suite methods.
+func assertionOperand(fn *ssa.Function, args []ssa.Value, v ssa.Value) bool {
+	if fn == nil || fn.Pkg == nil || fn.Signature.Recv() != nil || len(args) < 2 || args[0] == v {
+		return false
+	}
+	switch fn.Pkg.Pkg.Path() {
+	case "github.com/stretchr/testify/assert", "github.com/stretchr/testify/require":
+	default:
+		return false
+	}
+	test, ok := args[0].(*ssa.MakeInterface)
+	if !ok || test.X.Type().String() != "*testing.T" {
+		return false
+	}
+	switch fn.Name() {
+	case "Equal", "NotEqual", "Less", "LessOrEqual", "Greater", "GreaterOrEqual", "True", "False", "Nil", "NotNil", "NoError", "Error", "Len", "Empty", "NotEmpty":
+		return slices.Contains(args[1:], v)
+	}
+	return false
 }

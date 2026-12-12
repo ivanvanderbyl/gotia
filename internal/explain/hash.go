@@ -50,12 +50,11 @@ func (s *sliceFlow) hashSnapshot(read *ssa.Call, f *frame, slot int) (string, bo
 		cut := cuts[n.f]
 		before := beforeRead(cut)
 		next := func(v ssa.Value) bool { return walk(node{v, n.f}, path, depth+1) }
-		for _, ref := range *n.v.Referrers() {
+		for ref := range uses(n.v) {
 			if ref != cut && !before(ref) {
 				continue
 			}
 			switch u := ref.(type) {
-			case *ssa.DebugRef:
 			case *ssa.ChangeInterface:
 				if !next(u) {
 					return false
@@ -117,6 +116,11 @@ func (s *sliceFlow) hashSnapshot(read *ssa.Call, f *frame, slot int) (string, bo
 					}
 					method = fn.String()
 					switch method {
+					case "io.Copy":
+						if args[0] != n.v || !freshReader(args[1], u) {
+							return false
+						}
+						args = args[1:]
 					case "fmt.Fprintf", "fmt.Fprint", "fmt.Fprintln", "io.WriteString":
 						if len(args) == 0 || args[0] != n.v {
 							return false
@@ -144,4 +148,33 @@ func (s *sliceFlow) hashSnapshot(read *ssa.Call, f *frame, slot int) (string, bo
 	}
 	s.sources[name+" Sum snapshot"] = true
 	return digest(parts...), true
+}
+
+// The initial string describes the copied bytes only for a fresh reader
+// whose cursor and contents cannot have changed through another alias.
+func freshReader(v ssa.Value, copyCall *ssa.Call) bool {
+	box, ok := v.(*ssa.MakeInterface)
+	if !ok {
+		return false
+	}
+	src, ok := box.X.(*ssa.Call)
+	if !ok || src.Call.StaticCallee() == nil {
+		return false
+	}
+	switch src.Call.StaticCallee().String() {
+	case "bytes.NewBufferString", "strings.NewReader":
+	default:
+		return false
+	}
+	for use := range uses(src) {
+		if use != box {
+			return false
+		}
+	}
+	for use := range uses(box) {
+		if use != copyCall {
+			return false
+		}
+	}
+	return true
 }

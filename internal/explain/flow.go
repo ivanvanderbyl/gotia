@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"iter"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -83,12 +84,15 @@ func loadFlow(dir, path string, flags []string) (*flowIndex, error) {
 	if len(selected) == 0 {
 		return nil, fmt.Errorf("missing test variant of %s", path)
 	}
-	var local []*packages.Package
+	var local, modules []*packages.Package
 	packages.Visit(selected, func(p *packages.Package) bool {
-		if p.ForTest != path && (p.Module == nil || !p.Module.Main) {
+		if p.ForTest != path && p.Module == nil {
 			return false
 		}
-		local = append(local, p)
+		modules = append(modules, p)
+		if p.ForTest == path || p.Module.Main {
+			local = append(local, p)
+		}
 		return true
 	}, nil)
 	prog, _ := ssautil.Packages(local, ssa.GlobalDebug|ssa.InstantiateGenerics)
@@ -102,8 +106,8 @@ func loadFlow(dir, path string, flags []string) (*flowIndex, error) {
 		rows: map[ssa.Value]rowInput{}, calls: map[string][]ssa.CallInstruction{},
 		sites: map[int]sink{}, deps: map[string]string{},
 	}
+	a.indexGlobals(modules)
 	for _, p := range local {
-		a.indexGlobals(p)
 		for sel, selection := range p.TypesInfo.Selections {
 			if selection.Kind() == types.MethodVal {
 				a.methods[sel] = true
@@ -349,7 +353,7 @@ func (s *sliceFlow) expr(e ast.Expr, f *frame) string {
 	}
 	switch x := e.(type) {
 	case *ast.CallExpr:
-		args := []string{assertionKey(x.Fun, map[ast.Expr]bool{})}
+		args := []string{syntaxKey(x.Fun)}
 		for _, arg := range x.Args {
 			args = append(args, s.expr(arg, f))
 		}
@@ -358,7 +362,7 @@ func (s *sliceFlow) expr(e ast.Expr, f *frame) string {
 	default:
 		s.issues["missing SSA expression"] = true
 	}
-	return assertionKey(e, map[ast.Expr]bool{})
+	return syntaxKey(e)
 }
 
 func (s *sliceFlow) value(n node) string {
@@ -592,13 +596,7 @@ func (s *sliceFlow) result(parent *frame, call *ssa.Call, slot int) string {
 		prior := f.resultSlot
 		f.resultSlot = slot + 1
 		defer func() { f.resultSlot = prior }()
-		var recursive *frame
-		for prev := parent; prev != nil; prev = prev.parent {
-			if prev.fn == fn {
-				recursive = prev
-				break
-			}
-		}
+		recursive := parent.ancestor(fn)
 		if recursive == nil {
 			if key, ok := s.apply(resultSlot{fn, slot}, f); ok {
 				return key
@@ -685,7 +683,7 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 	}
 	s.steps++
 	var frames []*frame
-	for _, use := range *v.Referrers() {
+	for use := range uses(v) {
 		switch u := use.(type) {
 		case *ssa.MakeInterface:
 			frames = append(frames, s.closureFrames(u, env, target, depth+1)...)
@@ -768,7 +766,7 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 		}
 		sub := func(v ssa.Value) string { return s.value(node{v, n.f}) }
 		next := func(v ssa.Value, suffix string) { walk(node{v, n.f}, path+suffix, depth+1) }
-		for _, ref := range *n.v.Referrers() {
+		for ref := range uses(n.v) {
 			if n.f == root.f && !before(ref) {
 				continue
 			}
@@ -833,7 +831,7 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 						}
 						continue
 					}
-					if _, builtin := c.Value.(*ssa.Builtin); !builtin && !readOnly(fn) {
+					if _, builtin := c.Value.(*ssa.Builtin); !builtin {
 						name := "dynamic call"
 						if fn != nil {
 							name = fn.String()
@@ -845,14 +843,7 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 				f := s.enter(fn, r, n.f)
 				for i, arg := range f.args {
 					if arg == n.v && i < len(fn.Params) {
-						cycle := false
-						for prev := n.f; prev != nil; prev = prev.parent {
-							if prev.fn == fn {
-								cycle = true
-								break
-							}
-						}
-						if cycle {
+						if n.f.ancestor(fn) != nil {
 							s.issues["recursive alias "+fn.String()] = true
 							continue
 						}
@@ -875,18 +866,14 @@ func singleDefinition(ptr ssa.Value, load *ssa.UnOp) ssa.Value {
 		return nil
 	}
 	var store *ssa.Store
-	for _, ins := range *alloc.Referrers() {
+	for ins := range uses(alloc) {
 		switch i := ins.(type) {
-		case *ssa.DebugRef:
 		case *ssa.UnOp:
 			if i.Op != token.MUL {
 				return nil
 			}
 		case *ssa.FieldAddr:
-			for _, use := range *i.Referrers() {
-				if _, ok := use.(*ssa.DebugRef); ok {
-					continue
-				}
+			for use := range uses(i) {
 				if read, ok := use.(*ssa.UnOp); !ok || read.Op != token.MUL {
 					return nil
 				}
@@ -903,22 +890,23 @@ func singleDefinition(ptr ssa.Value, load *ssa.UnOp) ssa.Value {
 	return dominatingStore(store, load)
 }
 
-// These library operations inspect their container arguments. Do not
-// assume the same of arbitrary functions with similar unqualified names.
-func readOnly(fn *ssa.Function) bool {
-	if fn == nil {
-		return false
+func (f *frame) ancestor(fn *ssa.Function) *frame {
+	for ; f != nil; f = f.parent {
+		if f.fn == fn {
+			return f
+		}
 	}
-	if fn.Origin() != nil {
-		fn = fn.Origin()
+	return nil
+}
+
+// Debug references connect syntax to SSA but have no runtime effects.
+// Callers traversing arbitrary values must first check for a use list.
+func uses(v ssa.Value) iter.Seq[ssa.Instruction] {
+	return func(yield func(ssa.Instruction) bool) {
+		for _, ins := range *v.Referrers() {
+			if _, debug := ins.(*ssa.DebugRef); !debug && !yield(ins) {
+				return
+			}
+		}
 	}
-	switch fn.String() {
-	case "fmt.Errorf", "fmt.Sprintf", "encoding/json.Marshal", "encoding/json/v2.Marshal", "slices.Concat", "slices.Values", "strings.Join", "strings.NewReader", "bytes.Equal", "bytes.Compare", "bytes.Contains",
-		"slices.Equal", "slices.EqualFunc", "slices.Contains", "slices.Index", "slices.Clone",
-		"maps.Equal", "maps.EqualFunc", "maps.Clone", "reflect.DeepEqual",
-		"path/filepath.Join", "path.Join", "os.ReadFile", "os.WriteFile",
-		"(*testing.common).Fatal", "(*testing.common).Fatalf", "(*testing.common).Error", "(*testing.common).Errorf":
-		return true
-	}
-	return false
 }

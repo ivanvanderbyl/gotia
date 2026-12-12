@@ -807,8 +807,21 @@ race freedom.
 For recursive functions that only compute values, gotia can link a call
 back to the same result slot and track its transformed arguments. Unknown
 calls, shared writes and unsupported parameter types prevent this shortcut.
-For private literal globals, gotia checks uses across the package, including
-initialisers and tests, before treating data as read-only.
+For private literal globals and constant compiled regular expressions,
+gotia checks consumers across the package, including initialisers and
+tests, before treating the value as read-only. An escaped pattern or
+a call to `Longest` rules out that shortcut. For error sentinels created
+with `errors.New` and a constant message, it checks assignments and
+address-taking across the loaded module graph, including external tests.
+The fingerprint preserves each sentinel's identity.
+
+The analysis tracks changes made by `copy`, `delete` and `clear`. For a
+supported hash, `io.Copy` can contribute the contents of a fresh
+`strings.NewReader` or `bytes.NewBufferString` with no other consumers.
+Successful Testify comparisons with a concrete `*testing.T` can inspect
+their data arguments without triggering an unknown write. This model
+excludes custom callbacks, suite receivers and destinations such as
+the target of `ErrorAs`.
 
 For range tables, `table_values` holds bounded digests of observed fields,
 including method receivers and directly used range bindings (`$key` and

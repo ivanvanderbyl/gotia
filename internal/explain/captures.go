@@ -19,7 +19,7 @@ func capturedDefinition(load *ssa.UnOp, f *frame) node {
 		return node{}
 	}
 	var store *ssa.Store
-	for _, use := range *a.Referrers() {
+	for use := range uses(a) {
 		if i, ok := use.(*ssa.Store); ok {
 			if i.Addr != a || store != nil {
 				return node{}
@@ -35,8 +35,8 @@ func capturedDefinition(load *ssa.UnOp, f *frame) node {
 		if depth > 32 {
 			return false
 		}
-		for _, use := range *v.Referrers() {
-			if _, ok := use.(*ssa.DebugRef); ok || use == store {
+		for use := range uses(v) {
+			if use == store {
 				continue
 			}
 			if depth == 0 && !dominatesInstruction(store, use) {
@@ -87,10 +87,7 @@ func callbackField(site *ssa.Call, arg ssa.Value) *ssa.FieldAddr {
 	}
 	param := ctor.Params[i]
 	var field *ssa.FieldAddr
-	for _, ref := range *param.Referrers() {
-		if _, ok := ref.(*ssa.DebugRef); ok {
-			continue
-		}
+	for ref := range uses(param) {
 		store, ok := ref.(*ssa.Store)
 		if !ok || store.Val != param || field != nil {
 			return nil
@@ -103,9 +100,9 @@ func callbackField(site *ssa.Call, arg ssa.Value) *ssa.FieldAddr {
 	if field == nil {
 		return nil
 	}
-	for _, ref := range *obj.Referrers() {
+	for ref := range uses(obj) {
 		switch r := ref.(type) {
-		case *ssa.DebugRef, *ssa.Return:
+		case *ssa.Return:
 		case *ssa.FieldAddr:
 			if r.Field == field.Field && r != field {
 				return nil
@@ -114,9 +111,8 @@ func callbackField(site *ssa.Call, arg ssa.Value) *ssa.FieldAddr {
 			return nil
 		}
 	}
-	for _, use := range *field.Referrers() {
+	for use := range uses(field) {
 		switch u := use.(type) {
-		case *ssa.DebugRef:
 		case *ssa.Store:
 			if u.Val != param {
 				return nil
@@ -132,18 +128,12 @@ func callbackField(site *ssa.Call, arg ssa.Value) *ssa.FieldAddr {
 // elsewhere. A direct call supplies a precise frame for the parameters.
 func fieldCalls(addr *ssa.FieldAddr) ([]*ssa.Call, bool) {
 	var calls []*ssa.Call
-	for _, r := range *addr.Referrers() {
-		if _, ok := r.(*ssa.DebugRef); ok {
-			continue
-		}
+	for r := range uses(addr) {
 		load, ok := r.(*ssa.UnOp)
 		if !ok || load.Op != token.MUL {
 			return nil, false
 		}
-		for _, ref := range *load.Referrers() {
-			if _, ok := ref.(*ssa.DebugRef); ok {
-				continue
-			}
+		for ref := range uses(load) {
 			call, ok := ref.(*ssa.Call)
 			if !ok || call.Call.Value != load {
 				return nil, false
@@ -178,9 +168,8 @@ func (s *sliceFlow) storedCallback(site *ssa.Call, arg ssa.Value, env *frame, ta
 		if depth > 48 || s.steps > flowBudget || n.v.Referrers() == nil {
 			return false
 		}
-		for _, use := range *n.v.Referrers() {
+		for use := range uses(n.v) {
 			switch u := use.(type) {
-			case *ssa.DebugRef:
 			case *ssa.FieldAddr:
 				if u.Field != field.Field {
 					continue
@@ -237,14 +226,7 @@ func (s *sliceFlow) storedCallback(site *ssa.Call, arg ssa.Value, env *frame, ta
 					if j >= len(callee.Params) {
 						return false
 					}
-					recursive := false
-					for p := n.f; p != nil; p = p.parent {
-						if p.fn == callee {
-							recursive = true
-							break
-						}
-					}
-					if recursive {
+					if n.f.ancestor(callee) != nil {
 						// Retain the inputs at the back edge. The next
 						// iteration calls the same field on the same object.
 						for _, a := range u.Call.Args {
@@ -302,7 +284,7 @@ func typeCheckCallbacks(store *ssa.Store, env *frame, target node) []*frame {
 	cl := target.v.(*ssa.MakeClosure)
 	fn := cl.Fn.(*ssa.Function)
 	var frames []*frame
-	for _, use := range *conf.Referrers() {
+	for use := range uses(conf) {
 		call, ok := use.(*ssa.Call)
 		if !ok || call.Call.StaticCallee() == nil || call.Call.StaticCallee().String() != "(*go/types.Config).Check" || !dominatesInstruction(store, call) {
 			continue

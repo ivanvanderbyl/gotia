@@ -3,6 +3,8 @@
 package explain
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -210,5 +212,156 @@ func TestTable(t *testing.T){
 	before, after := cases["TestBefore"], cases["TestAfter"]
 	if before.Status != "pass" || after.Status != "pass" || slices.Equal(before.Assertions, after.Assertions) {
 		t.Errorf("builder snapshots: %+v %+v", before, after)
+	}
+}
+
+func TestGlobalConsumers(t *testing.T) {
+	dir := module(t, map[string]string{
+		"g.go": `package shop
+import("errors";"regexp";"bytes")
+var ErrFixed=errors.New("same")
+var ErrOther=errors.New("same")
+var ErrReset=errors.New("same")
+var ErrEscaped=errors.New("same")
+var prefix=[]byte("a")
+var re=regexp.MustCompile("ab")
+var other=regexp.MustCompile("a")
+var list=[]*regexp.Regexp{regexp.MustCompile("b")}
+var altered=regexp.MustCompile("ab")
+var leaked=[]*regexp.Regexp{regexp.MustCompile("a")}
+func Match(s string)bool{
+ p:=re
+ if len(s)==1{p=other}
+ for _,pat:=range list{if pat.MatchString(s)&&p.MatchString(s){return bytes.HasPrefix([]byte(s),prefix)}}
+ return false
+}
+func observe(e error)bool{return e!=nil}
+func Fixed()bool{return observe(ErrFixed)}
+func Other()bool{return observe(ErrOther)}
+func Reset()bool{return observe(ErrReset)}
+func Escaped()bool{return observe(ErrEscaped)}
+func Changed()bool{return altered.MatchString("ab")}
+func Leaked()bool{for _,p:=range leaked{return p.MatchString("ab")};return false}
+func never(){p:=altered;p.Longest();for _,v:=range leaked{v.Longest()}}
+`,
+		"g_test.go": `package shop_test
+import("testing";"shop")
+func never(){shop.ErrReset=nil;_=&shop.ErrEscaped}
+func TestMatch(t *testing.T){if !shop.Match("ab"){t.Fail()}}
+func TestFixed(t *testing.T){if !shop.Fixed(){t.Fail()}}
+func TestOther(t *testing.T){if !shop.Other(){t.Fail()}}
+func TestReset(t *testing.T){if !shop.Reset(){t.Fail()}}
+func TestEscape(t *testing.T){if !shop.Escaped(){t.Fail()}}
+func TestChanged(t *testing.T){if !shop.Changed(){t.Fail()}}
+func TestLeaked(t *testing.T){if !shop.Leaked(){t.Fail()}}
+`})
+	r, err := Redundant(RedundantOptions{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := r.Packages[0].Cases
+	if len(cases) != 7 {
+		t.Fatal(len(cases))
+	}
+	for _, c := range cases {
+		switch c.Name {
+		case "TestMatch", "TestFixed", "TestOther":
+			if c.Status != "pass" || c.Class != "unique" {
+				t.Errorf("%s %s %s %v", c.Name, c.Class, c.Status, c.FlowLimits)
+			}
+		default:
+			if c.Status != incompleteFlow || c.CoveredBy != "" {
+				t.Errorf("missed write through %s: %s", c.Name, c.Status)
+			}
+		}
+	}
+}
+
+func TestBuiltinMutations(t *testing.T) {
+	dir := module(t, map[string]string{
+		"buf.go": `package shop
+func Check(p []byte)bool{return len(p)>0}
+func Count(m map[int]int)bool{return len(m)==1}
+`,
+		"buf_test.go": `package shop
+import "testing"
+func TestCopyA(t *testing.T){p:=make([]byte,1);copy(p,"a");if !Check(p){t.Fail()}}
+func TestCopyB(t *testing.T){p:=make([]byte,1);copy(p,"b");if !Check(p){t.Fail()}}
+func TestClear(t *testing.T){p:=make([]byte,1);clear(p);if !Check(p){t.Fail()}}
+func TestDeleteA(t *testing.T){m:=map[int]int{1:1,2:2};delete(m,1);if !Count(m){t.Fail()}}
+func TestDeleteB(t *testing.T){m:=map[int]int{1:1,2:2};delete(m,2);if !Count(m){t.Fail()}}
+`})
+	r, err := Redundant(RedundantOptions{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range r.Packages[0].Cases {
+		if c.Class != "unique" || !strings.Contains(strings.Join(c.Flows, " "), " write") {
+			t.Errorf("missing write: %s %s %v", c.Name, c.Class, c.Flows)
+		}
+	}
+}
+
+// Use an offline dependency with the same exported signatures. Its body
+// is unavailable to SSA, just as it would be in a consuming module.
+func TestDependencyObservations(t *testing.T) {
+	dir := module(t, map[string]string{
+		"item.go": `package shop
+func Check(n int)bool{return n>0}
+`,
+		"item_test.go": `package shop
+import("testing";"github.com/stretchr/testify/assert")
+func never(){assert.ErrChanged=nil}
+func TestSentinel(t *testing.T){if assert.ErrFixed==nil || !Check(1){t.Fail()}}
+func TestReassigned(t *testing.T){if assert.ErrChanged==nil || !Check(1){t.Fail()}}
+func TestValue(t *testing.T){v:=1;assert.Equal(t,&v,&v);if !Check(v){t.Fail()}}
+func TestDestination(t *testing.T){v:=1;assert.ErrorAs(t,assert.ErrFixed,&v);if !Check(v){t.Fail()}}
+func TestGuards(t *testing.T){
+ for _,r:=range []struct{name string; skip bool; input any}{{"a",false,"abc"},{"b",false,"abd"}}{
+  t.Run(r.name,func(t *testing.T){
+   if r.skip{return}
+   s:=r.input.(string)
+   if !Check(len(s[:2])){t.Fail()}
+  })
+ }
+}
+`})
+	dep := filepath.Join(dir, "assert")
+	if err := os.Mkdir(dep, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for path, src := range map[string]string{
+		"go.mod":        "module shop\n\ngo 1.27\nrequire github.com/stretchr/testify/assert v0.0.0\nreplace github.com/stretchr/testify/assert => ./assert\n",
+		"assert/go.mod": "module github.com/stretchr/testify/assert\n\ngo 1.27\n",
+		"assert/assert.go": `package assert
+import "errors"
+type TestingT interface{Errorf(string,...any)}
+var ErrFixed=errors.New("fixed")
+var ErrChanged=errors.New("changed")
+func Equal(t TestingT,a,b any,msg ...any)bool{return a==b}
+func ErrorAs(t TestingT,err error,target any,msg ...any)bool{return true}
+`} {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := Redundant(RedundantOptions{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Packages[0].Cases) != 6 {
+		t.Fatal("missing cases")
+	}
+	for _, c := range r.Packages[0].Cases {
+		switch c.Name {
+		case "TestReassigned", "TestDestination":
+			if c.Status != incompleteFlow || c.CoveredBy != "" {
+				t.Errorf("unsafe proof %s %s", c.Name, c.Status)
+			}
+		default:
+			if c.Status != "pass" || c.Class != "unique" {
+				t.Errorf("%s %s %v", c.Name, c.Class, c.FlowLimits)
+			}
+		}
 	}
 }

@@ -86,21 +86,25 @@ func buildTrace(tmp string, pkg *meta.Package, flags []string) (*trace, error) {
 		replace[filepath.Join(pkg.Dir, name)] = dest
 		return os.WriteFile(dest, data, 0600)
 	}
-	support := map[string]string{pkg.Name: "gotia_redundant_generated_test.go"}
+	generated := "gotia_redundant_generated_test.go"
+	if len(pkg.GoFiles) > 0 {
+		generated = "gotia_redundant_generated.go"
+	}
+	support := map[string]string{filepath.Join(pkg.Dir, generated): pkg.Name}
 	for _, name := range slices.Concat(pkg.GoFiles, pkg.TestGoFiles, pkg.XTestGoFiles) {
 		data, pkgName, err := tr.rewrite(filepath.Join(pkg.Dir, name))
 		if err != nil {
 			return nil, err
 		}
 		if pkgName != pkg.Name {
-			support[pkgName] = "gotia_redundant_external_test.go"
+			support[filepath.Join(pkg.Dir, "gotia_redundant_external_test.go")] = pkgName
 		}
 		if err := put(name, data); err != nil {
 			return nil, err
 		}
 	}
 	// Test support libraries in other workspace packages may contain sinks.
-	helpers := map[string]string{}
+
 	for _, path := range slices.Sorted(maps.Keys(flow.deps)) {
 		before := len(tr.probes)
 		data, name, err := tr.rewrite(path)
@@ -115,10 +119,9 @@ func buildTrace(tmp string, pkg *meta.Package, flags []string) (*trace, error) {
 			return nil, err
 		}
 		replace[path] = dest
-		helpers[filepath.Dir(path)] = name
+		support[filepath.Join(filepath.Dir(path), "gotia_redundant_helper.go")] = name
 	}
-	for dir, name := range helpers {
-		path := filepath.Join(dir, "gotia_redundant_helper.go")
+	for path, name := range support {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			return nil, fmt.Errorf("cannot overlay %s", path)
 		}
@@ -128,21 +131,6 @@ func buildTrace(tmp string, pkg *meta.Package, flags []string) (*trace, error) {
 			return nil, err
 		}
 		replace[path] = dest
-	}
-	for pkgName, name := range support {
-		// A non-test support file is needed by the ordinary package when an
-		// external test imports it. Keep test-only packages test-only.
-		if pkgName == pkg.Name && len(pkg.GoFiles) > 0 {
-			name = "gotia_redundant_generated.go"
-		}
-		if _, err := os.Lstat(filepath.Join(pkg.Dir, name)); !os.IsNotExist(err) {
-			return nil, fmt.Errorf("cannot overlay %s", name)
-		}
-		data := fmt.Appendf(nil, supportSource, pkgName, fieldImports, len(tr.probes)*outcomeSlots)
-		data = append(data, fieldSource...)
-		if err := put(name, data); err != nil {
-			return nil, err
-		}
 	}
 	overlay, err := json.Marshal(map[string]map[string]string{"Replace": replace})
 	if err != nil {

@@ -35,9 +35,8 @@ func (s *sliceFlow) receive(read *ssa.UnOp, f *frame) (string, bool) {
 		if depth > 16 || n.v.Referrers() == nil {
 			return false
 		}
-		for _, use := range *n.v.Referrers() {
+		for use := range uses(n.v) {
 			switch u := use.(type) {
-			case *ssa.DebugRef:
 			case *ssa.UnOp:
 				if u != read || n.f != f {
 					return false
@@ -96,9 +95,8 @@ func (s *sliceFlow) joinedReceive(read *ssa.UnOp, f *frame) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	for _, use := range *channel.Referrers() {
+	for use := range uses(channel) {
 		switch i := use.(type) {
-		case *ssa.DebugRef:
 		case *ssa.Store:
 			if i.Addr != cell {
 				return "", false
@@ -110,12 +108,12 @@ func (s *sliceFlow) joinedReceive(read *ssa.UnOp, f *frame) (string, bool) {
 	var closeCall, launch, wait *ssa.Call
 	var producer *ssa.MakeClosure
 	var send *ssa.Send
-	for _, use := range *cell.Referrers() {
+	for use := range uses(cell) {
 		switch i := use.(type) {
-		case *ssa.DebugRef, *ssa.Store:
+		case *ssa.Store:
 		case *ssa.UnOp:
-			for _, ref := range *i.Referrers() {
-				if _, ok := ref.(*ssa.DebugRef); ok || ref == read {
+			for ref := range uses(i) {
+				if ref == read {
 					continue
 				}
 				call, ok := ref.(*ssa.Call)
@@ -133,10 +131,7 @@ func (s *sliceFlow) joinedReceive(read *ssa.UnOp, f *frame) (string, bool) {
 				return "", false
 			}
 			producer = i
-			for _, ref := range *i.Referrers() {
-				if _, ok := ref.(*ssa.DebugRef); ok {
-					continue
-				}
+			for ref := range uses(i) {
 				call, ok := ref.(*ssa.Call)
 				if !ok || launch != nil || call.Call.StaticCallee() == nil || call.Call.StaticCallee().String() != "(*sync.WaitGroup).Go" {
 					return "", false
@@ -147,18 +142,12 @@ func (s *sliceFlow) joinedReceive(read *ssa.UnOp, f *frame) (string, bool) {
 				if v != cell {
 					continue
 				}
-				for _, ref := range *i.Fn.(*ssa.Function).FreeVars[j].Referrers() {
-					if _, ok := ref.(*ssa.DebugRef); ok {
-						continue
-					}
+				for ref := range uses(i.Fn.(*ssa.Function).FreeVars[j]) {
 					r, ok := ref.(*ssa.UnOp)
 					if !ok {
 						return "", false
 					}
-					for _, u := range *r.Referrers() {
-						if _, ok := u.(*ssa.DebugRef); ok {
-							continue
-						}
+					for u := range uses(r) {
 						w, ok := u.(*ssa.Send)
 						if !ok || w.Chan != r || send != nil || beforeRead(w)(w) {
 							return "", false
@@ -178,8 +167,8 @@ func (s *sliceFlow) joinedReceive(read *ssa.UnOp, f *frame) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	for _, use := range *group.Referrers() {
-		if _, ok := use.(*ssa.DebugRef); ok || use == launch {
+	for use := range uses(group) {
+		if use == launch {
 			continue
 		}
 		w, ok := use.(*ssa.Call)
