@@ -763,23 +763,44 @@ even though branch coverage and mutation probes target the package under test.
 
 The JSON field `assertion_flows` links possible sources (including result
 slots and named fields) to reached checks and their fingerprints. A flow
-is a static dependency, not proof that a particular branch ran. Calls
-outside the workspace generally contribute their identity, receiver,
+is a static dependency. It does not prove that a particular branch ran.
+Calls outside the workspace generally contribute their identity, receiver,
 arguments and result slot. These are marked opaque. Models for common
-library operations include JSON decoding and collection comparisons.
-For range-row fields gotia records bounded digests of observed values,
-including arrays, slices, maps and structs. It sorts map entries and
+library operations include JSON decoding, collection comparisons and
+writes into local `strings.Builder` and `bytes.Buffer` values.
+
+For recursive functions that only compute values, gotia can link a call
+back to the same result slot and track its transformed arguments. Unknown
+calls, shared writes and unsupported parameter types prevent this shortcut.
+For private literal globals, gotia checks uses across the package, including
+initialisers and tests, before treating data as read-only.
+
+For range tables, `table_values` holds bounded digests of observed fields.
+`table_rows` preserves combinations of fields read in the same iteration.
+For example, rows (1, 3) and (2, 4) are distinguishable from (1, 4) and
+(2, 3), even though the column values match. Row order and repeated
+identical readings do not affect comparison. Gotia sorts map entries and
 does not call custom formatting methods.
 
-When a dependency cannot be resolved reliably, `flow_limits` explains
-why. Examples include ambiguous helper calls on one line, unresolved
-dynamic calls, recursion, shared mutable state and analysis budgets.
-Those cases are inconclusive and suppress the package's suggested cover.
-The same applies to unsupported or oversized observed table values.
+When a dependency cannot be resolved reliably, `flow_limits` explains why.
+`partial_flow_ids` links to the package's `partial_flows`, where each
+unresolved check, source list and set of limits is recorded once. Gotia
+excludes such cases from duplicate and subsumption matches and skips
+their mutation runs. Any incomplete flow suppresses the package's
+suggested cover.
 
-With `--mutate`, gotia reruns **each** passing case against each non-loop
-condition it evaluated, one mutation at a time. It flips the outcome, and
-also changes strictness for an ordering comparison that saw equal operands.
+Even with incomplete data flow, a single covering test must contain all
+of the case's observed functions, branch outcomes and table evidence.
+After a complete baseline run, gotia intersects the lists of cases sharing
+these observations. If only the case itself remains, `distinguishing_evidence`
+lists the observations that ruled out every peer. This one-way check is
+disabled for limited runs, unsuccessful baselines and unsupported table
+values. A partial match never establishes redundancy.
+
+With `--mutate`, gotia reruns each passing case with complete flows against
+each non-loop condition the case evaluated, one mutation at a time. It
+flips the outcome and changes strictness in a separate run when an ordering
+comparison saw equal operands.
 Only an attributed failure of that case counts as a kill. This can take
 many more invocations than an ordinary test run. Use `--max-tests N` to
 limit the cases per package (default all). Discovery can still execute the
@@ -792,8 +813,9 @@ whole parent. `--timeout` bounds individual runs (default two minutes).
 | `subsumed` | Another single case contains all its evidence and more. |
 | `overlapping` | Other cases collectively cover it but no single case does. |
 | `unique` | At least one observation belongs only to this case. |
+| `distinct` | Assertion flow is incomplete, but no single peer contains all the observed runtime evidence. |
 | `incidental` | Reached code without a recognised assertion or mutation kill. |
-| `inconclusive` | No observed package function, unreliable execution or unsupported data. |
+| `inconclusive` | Unreliable execution, missing probes or unresolved evidence with a possible covering peer. |
 
 `--json FILE` writes the evidence and a suggested cover. Use `--json -` for
 JSON on standard output. The cover is a greedy estimate of which cases
@@ -807,8 +829,8 @@ between runs and are not CI savings.
 Setup and cleanup count towards each case. Pointer writes are conservative
 and can include stores on other paths. Reflection, concurrent effects,
 third-party callbacks, external state and complex escaping aliases are
-not fully modelled. Only a subset of Go checks and
-mutations is observed. Check for distinct business examples, historical
+not fully modelled. Only a subset of Go checks and mutations is observed.
+Check for distinct business examples, historical
 regressions and side effects before consolidating any tests. A failed or
 skipped baseline, timeout or crash never supplies evidence for redundancy.
 The command is advisory. Reported results exit 0, argument or analysis

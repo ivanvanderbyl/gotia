@@ -54,6 +54,17 @@ func assertionKey(expr ast.Expr, fields map[*ast.SelectorExpr]bool) string {
 			if x.Ellipsis.IsValid() {
 				text += "..."
 			}
+		case *ast.CompositeLit:
+			var values []string
+			if x.Type != nil {
+				values = append(values, shape(x.Type))
+			}
+			for _, item := range x.Elts {
+				values = append(values, shape(item))
+			}
+			text = "literal " + strings.Join(values, ",")
+		case *ast.KeyValueExpr:
+			text = shape(x.Key) + ":" + shape(x.Value)
 		case *ast.BinaryExpr:
 			text = shape(x.X) + x.Op.String() + shape(x.Y)
 		case *ast.UnaryExpr:
@@ -206,15 +217,38 @@ func (in *instrumented) checks(a *flowIndex) {
 		return true
 	})
 
-	// Only wrap values in read positions. Keep selectors addressable when
-	// they occur under &, on the left of an assignment or as receivers.
+	// Group reads by dynamic iteration. Two loops can exercise identical
+	// columns while pairing inputs with different expected values.
+	rows := map[*ast.Object]string{}
+	loops := map[*ast.Object]*ast.RangeStmt{}
 	ast.PreorderStack(in.file, nil, func(n ast.Node, stack []ast.Node) bool {
+		if loop, ok := n.(*ast.RangeStmt); ok {
+			for _, v := range []ast.Expr{loop.Key, loop.Value} {
+				if id, ok := v.(*ast.Ident); ok && rangeVariable(id) {
+					loops[id.Obj] = loop
+				}
+			}
+		}
 		sel, ok := n.(*ast.SelectorExpr)
-		if !ok || !fields[sel] {
+		if !ok {
 			return true
 		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok || loops[id.Obj] == nil || !fields[sel] {
+			return true
+		}
+		var read ast.Expr = sel
+		if u, ok := stack[len(stack)-1].(*ast.UnaryExpr); ok && u.Op == token.AND {
+			// Preserve addressability. Probe the pointer expression once,
+			// including fields passed via an options struct.
+			read = u
+		}
 		switch parent := stack[len(stack)-1].(type) {
-		case *ast.BinaryExpr:
+		case *ast.BinaryExpr, *ast.KeyValueExpr, *ast.CompositeLit:
+		case *ast.UnaryExpr:
+			if read == sel {
+				return true
+			}
 		case *ast.CallExpr:
 			if parent.Fun == sel {
 				return true
@@ -227,8 +261,14 @@ func (in *instrumented) checks(a *flowIndex) {
 			return true
 		}
 		p := in.newProbe(probe{kind: "field", line: in.lineOf(sel.Pos()), expr: sel.Sel.Name})
-		in.insert(p.id, sel.Pos(), fmt.Sprintf("gotiaField(%d, ", p.id), false)
-		in.insert(p.id, sel.End(), ")", true)
+		row := rows[id.Obj]
+		if row == "" {
+			row = fmt.Sprintf("gotiaIteration%d", p.id)
+			rows[id.Obj] = row
+			in.insert(p.id, loops[id.Obj].Body.Lbrace+1, fmt.Sprintf(" %s:=gotiaNextRow(%d); ", row, p.id), false)
+		}
+		in.insert(p.id, read.Pos(), fmt.Sprintf("gotiaField(%d, %s, ", p.id, row), false)
+		in.insert(p.id, read.End(), ")", true)
 		return true
 	})
 }
@@ -282,7 +322,13 @@ func gotiaAssert(id, skip int) {
     if gotiaOut!=nil && !gotiaContexts[key]{gotiaContexts[key]=true;gotiaOut.WriteString(key+"\n")}
 }
 
-func gotiaField[T any](id int, value T) T {
+var gotiaRowCounter gotiaAtomic.Uint64
+
+func gotiaNextRow(scope int) string {
+    return gotiaStrconv.Itoa(scope)+"."+gotiaStrconv.FormatUint(gotiaRowCounter.Add(1),10)
+}
+
+func gotiaField[T any](id int, row string, value T) T {
     if gotiaOS.Getenv("GOTIA_PROBE_OUT")==""{return value}
     gotiaHit(id)
     remaining:=4096
@@ -290,7 +336,7 @@ func gotiaField[T any](id int, value T) T {
     if digest==""{digest="unknown"}
     gotiaMu.Lock()
     defer gotiaMu.Unlock()
-    if gotiaOut!=nil{gotiaOut.WriteString("v"+gotiaStrconv.Itoa(id)+"="+digest+"\n")}
+    if gotiaOut!=nil{gotiaOut.WriteString("v"+gotiaStrconv.Itoa(id)+":"+row+"="+digest+"\n")}
     return value
 }
 

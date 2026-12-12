@@ -24,6 +24,7 @@ type trace struct {
 	probes        []*probe
 	locations     []string
 	flow          *flowIndex
+	partial       map[string]PartialFlow
 }
 
 func (tr *trace) rewrite(path string) ([]byte, string, error) {
@@ -77,7 +78,7 @@ func buildTrace(tmp string, pkg *meta.Package, flags []string) (*trace, error) {
 	if err != nil {
 		return nil, err
 	}
-	tr := &trace{flow: flow, dir: pkg.Dir, exe: filepath.Join(tmp, "cases.test"), out: filepath.Join(tmp, "observations")}
+	tr := &trace{partial: map[string]PartialFlow{}, flow: flow, dir: pkg.Dir, exe: filepath.Join(tmp, "cases.test"), out: filepath.Join(tmp, "observations")}
 	replace := map[string]string{}
 	put := func(name string, data []byte) error {
 		dest := filepath.Join(tmp, name)
@@ -182,11 +183,17 @@ func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) [
 				hash, sources, issues := tr.flow.analyse(p.id, context)
 				c.Assertions = append(c.Assertions, hash)
 				c.Checks = append(c.Checks, loc+" "+hash)
-				for _, source := range sources {
-					c.Flows = append(c.Flows, source+" -> "+loc+" "+hash)
-				}
-				for _, issue := range issues {
-					c.FlowLimits = append(c.FlowLimits, loc+" "+issue)
+				if len(issues) > 0 {
+					// Table cases often share the same large unresolved slice.
+					// Index it once, separately from complete assertion paths.
+					id := digest(loc, hash, digest(sources...), digest(issues...))
+					tr.partial[id] = PartialFlow{ID: id, Site: loc, Assertion: hash, Sources: sources, Limits: issues}
+					c.PartialIDs = append(c.PartialIDs, id)
+					c.FlowLimits = append(c.FlowLimits, issues...)
+				} else {
+					for _, source := range sources {
+						c.Flows = append(c.Flows, source+" -> "+loc+" "+hash)
+					}
 				}
 			}
 		case kindEntry:
@@ -208,12 +215,12 @@ func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) [
 			}
 		}
 	}
-	for _, list := range []*[]string{&c.Flows, &c.FlowLimits, &c.Checks} {
+	for _, list := range []*[]string{&c.Flows, &c.FlowLimits, &c.Checks, &c.PartialIDs} {
 		slices.Sort(*list)
 		*list = slices.Compact(*list)
 	}
 	if len(c.FlowLimits) > 0 {
-		c.Status = "incomplete data flow"
+		c.Status = incompleteFlow
 	}
 	slices.Sort(c.Assertions)
 	c.Assertions = slices.Compact(c.Assertions)

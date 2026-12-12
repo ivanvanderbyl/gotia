@@ -82,7 +82,7 @@ func Compute(n int)int{if n>3{return n};return 2}`,
 	for _, c := range r.Packages[0].Cases {
 		cases[c.Name] = c
 		if c.Name == "TestRecursive" {
-			if c.Class != "inconclusive" || len(c.FlowLimits) == 0 {
+			if c.Status != "pass" || len(c.FlowLimits) > 0 || !strings.Contains(strings.Join(c.Flows, " "), "shop.Recur result[0] (recursive)") {
 				t.Errorf("recursion %+v", c)
 			}
 			continue
@@ -148,7 +148,11 @@ func TestLongB(t *testing.T){if shop.Length("123456789012345678901234567890BBBBB
 			}
 			continue
 		}
-		if c.Class != "inconclusive" || len(c.FlowLimits) == 0 || c.CoveredBy != "" {
+		want := "inconclusive"
+		if c.Name == "TestDispatch" {
+			want = "distinct"
+		}
+		if c.Class != want || c.Status != incompleteFlow || len(c.FlowLimits) == 0 || c.CoveredBy != "" {
 			t.Errorf("expected incomplete flow %+v", c)
 		}
 	}

@@ -81,6 +81,7 @@ type execution struct {
 	hits        map[int]bool
 	contexts    map[int][]string
 	fields      []string
+	rows        []string
 	unsupported bool
 }
 
@@ -153,6 +154,7 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 			return r, err
 		}
 		r.hits = map[int]bool{}
+		rows := map[string][]string{}
 		r.contexts = map[int][]string{}
 		for _, s := range strings.Fields(string(data)) {
 			if strings.HasPrefix(s, "a") {
@@ -172,15 +174,18 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 				continue
 			}
 			if strings.HasPrefix(s, "v") {
-				id, hash, ok := strings.Cut(s[1:], "=")
+				probeID, hash, ok := strings.Cut(s[1:], "=")
+				id, row, hasRow := strings.Cut(probeID, ":")
 				k, err := strconv.Atoi(id)
-				if !ok || err != nil || k < 0 || k >= len(tr.probes) || tr.probes[k].kind != "field" {
+				if !ok || !hasRow || err != nil || k < 0 || k >= len(tr.probes) || tr.probes[k].kind != "field" {
 					return r, fmt.Errorf("invalid field probe %q", s)
 				}
 				if hash == "unknown" {
 					r.unsupported = true
 				}
-				r.fields = append(r.fields, tr.probes[k].expr+"="+hash)
+				field := tr.probes[k].expr + "=" + hash
+				r.fields = append(r.fields, field)
+				rows[row] = append(rows[row], field)
 				continue
 			}
 			k, err := strconv.Atoi(s)
@@ -189,6 +194,17 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 			}
 			r.hits[k] = true
 		}
+		// Row IDs are process-local. Persist only sorted sets of bindings,
+		// independent of scheduling, table order or probe numbering.
+		for _, entries := range rows {
+			slices.Sort(entries)
+			entries = slices.Compact(entries)
+			if len(entries) > 1 {
+				r.rows = append(r.rows, digest(entries...))
+			}
+		}
+		slices.Sort(r.rows)
+		r.rows = slices.Compact(r.rows)
 	}
 	return r, nil
 }
@@ -261,6 +277,7 @@ func comparePackage(pkg *meta.Package, opts RedundantOptions) (*Comparison, erro
 		if c.Status == "pass" {
 			slices.Sort(r.fields)
 			c.Fields = slices.Compact(r.fields)
+			c.Rows = r.rows
 			mutations := tr.decode(&c, r.hits, r.contexts)
 			if r.unsupported {
 				c.Status = "unsupported table value"
@@ -286,6 +303,9 @@ func comparePackage(pkg *meta.Package, opts RedundantOptions) (*Comparison, erro
 			}
 		}
 		p.Cases = append(p.Cases, c)
+	}
+	for _, id := range slices.Sorted(maps.Keys(tr.partial)) {
+		p.PartialFlows = append(p.PartialFlows, tr.partial[id])
 	}
 	p.compare()
 	return p, nil

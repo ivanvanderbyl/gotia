@@ -27,6 +27,7 @@ type flowIndex struct {
 	owners    map[ast.Node]*ssa.Function
 	refs      map[ast.Expr]ssa.Value
 	constants map[ast.Expr]*ssa.Const
+	literals  map[*types.Var]string
 	rows      map[ssa.Value]string
 	calls     map[string][]ssa.CallInstruction
 	sites     map[int]sink
@@ -83,12 +84,13 @@ func loadFlow(dir, path string, flags []string) (*flowIndex, error) {
 	prog, _ := ssautil.Packages(local, ssa.GlobalDebug|ssa.InstantiateGenerics)
 	prog.Build()
 	a := &flowIndex{
-		cache: map[flowContext]flowResult{}, prog: prog, constants: map[ast.Expr]*ssa.Const{}, files: map[string]*ast.File{},
+		cache: map[flowContext]flowResult{}, prog: prog, literals: map[*types.Var]string{}, constants: map[ast.Expr]*ssa.Const{}, files: map[string]*ast.File{},
 		owners: map[ast.Node]*ssa.Function{}, refs: map[ast.Expr]ssa.Value{},
 		rows: map[ssa.Value]string{}, calls: map[string][]ssa.CallInstruction{},
 		sites: map[int]sink{}, deps: map[string]string{},
 	}
 	for _, p := range local {
+		a.indexGlobals(p)
 		for e, t := range p.TypesInfo.Types {
 			if t.Value != nil {
 				a.constants[e] = ssa.NewConst(t.Value, t.Type)
@@ -149,11 +151,13 @@ func (a *flowIndex) index(fn *ssa.Function) {
 // Each frame binds formal parameters and closure cells to the caller's
 // SSA values. A value in two calls to the same function has two identities.
 type frame struct {
-	fn       *ssa.Function
-	parent   *frame
-	args     []ssa.Value
-	bindings []ssa.Value
-	captured *frame
+	fn         *ssa.Function
+	parent     *frame
+	args       []ssa.Value
+	bindings   []ssa.Value
+	captured   *frame
+	receiver   node
+	resultSlot int // one-based, zero outside a return slice
 }
 type node struct {
 	v ssa.Value
@@ -167,6 +171,10 @@ func (n node) resolve() node {
 		switch v := n.v.(type) {
 		case *ssa.Parameter:
 			if i := slices.Index(n.f.fn.Params, v); i >= 0 && i < len(n.f.args) {
+				if i == 0 && n.f.receiver.v != nil {
+					n = n.f.receiver
+					continue
+				}
 				value = n.f.args[i]
 			}
 		case *ssa.FreeVar:
@@ -188,7 +196,10 @@ func bind(fn *ssa.Function, site ssa.CallInstruction, parent *frame) *frame {
 	if c.IsInvoke() {
 		f.args = append([]ssa.Value{c.Value}, c.Args...)
 	}
-	target := node{c.Value, parent}.resolve()
+	target := projection(node{c.Value, parent})
+	if box, ok := target.v.(*ssa.MakeInterface); ok && c.IsInvoke() {
+		f.receiver = node{box.X, target.f}
+	}
 	if cl, ok := target.v.(*ssa.MakeClosure); ok {
 		f.captured = target.f
 		f.bindings = cl.Bindings
@@ -322,6 +333,10 @@ func (s *sliceFlow) visit(n node) string {
 	case *ssa.Builtin:
 		return digest("builtin", v.Name())
 	case *ssa.Global:
+		if obj, ok := v.Object().(*types.Var); ok && s.literals[obj] != "" {
+			s.sources[v.String()+" (read-only)"] = true
+			return digest("literal", v.String(), s.literals[obj])
+		}
 		switch v.String() {
 		case "io.EOF", "io/fs.ErrNotExist", "io/fs.ErrExist", "io/fs.ErrPermission", "os.ErrNotExist":
 		default:
@@ -356,6 +371,9 @@ func (s *sliceFlow) visit(n node) string {
 		return digest("slot", fmt.Sprint(v.Index), sub(v.Tuple))
 	case *ssa.Field:
 		s.field(v.X.Type(), v.Field)
+		if origin := projection(n); origin != n {
+			return digest("field", v.Type().String(), fmt.Sprint(v.Field), s.value(origin))
+		}
 		return digest("field", fmt.Sprint(v.Field), sub(v.X))
 	case *ssa.FieldAddr:
 		s.field(v.X.Type(), v.Field)
@@ -365,6 +383,10 @@ func (s *sliceFlow) visit(n node) string {
 	case *ssa.UnOp:
 		if v.Op == token.MUL {
 			if addr, ok := v.X.(*ssa.FieldAddr); ok {
+				if val := storedField(addr.X, addr.Field, v, n.f); val.v != nil {
+					s.field(addr.X.Type(), addr.Field)
+					return digest("field", v.Type().String(), fmt.Sprint(addr.Field), s.value(val))
+				}
 				if val := singleDefinition(addr.X, v); val != nil {
 					s.field(addr.X.Type(), addr.Field)
 					return digest("field", fmt.Sprint(addr.Field), sub(val))
@@ -373,13 +395,16 @@ func (s *sliceFlow) visit(n node) string {
 			if val := singleDefinition(v.X, v); val != nil {
 				return sub(val)
 			}
+			if _, local := v.X.(*ssa.Alloc); local {
+				return digest("*", s.memory(node{v.X, n.f}, v))
+			}
 		}
 		if v.Op == token.ARROW {
 			s.issues["channel receive"] = true
 		}
 		return digest(v.Op.String(), sub(v.X))
 	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice:
-		return s.memory(n)
+		return s.memory(n, nil)
 	case *ssa.Phi:
 		args := []string{"phi"}
 		for i, edge := range v.Edges {
@@ -430,7 +455,7 @@ func (s *sliceFlow) target(c *ssa.CallCommon, f *frame) *ssa.Function {
 	if fn := c.StaticCallee(); fn != nil {
 		return fn
 	}
-	n := node{c.Value, f}.resolve()
+	n := projection(node{c.Value, f})
 	if c.IsInvoke() {
 		if box, ok := n.v.(*ssa.MakeInterface); ok {
 			return s.prog.LookupMethod(box.X.Type(), c.Method.Pkg(), c.Method.Name())
@@ -466,16 +491,15 @@ func (s *sliceFlow) result(parent *frame, call *ssa.Call, slot int) string {
 	parts := []string{label}
 	if fn != nil && len(fn.Blocks) > 0 {
 		f := bind(fn, call, parent)
-		// A recursive call may introduce new arguments. Retain them at the
-		// cycle boundary and withhold recommendations for the incomplete slice.
-		recursive := false
+		f.resultSlot = slot + 1
+		var recursive *frame
 		for prev := parent; prev != nil; prev = prev.parent {
 			if prev.fn == fn {
-				recursive = true
+				recursive = prev
 				break
 			}
 		}
-		if !recursive {
+		if recursive == nil {
 			if !strings.HasSuffix(s.prog.Fset.Position(fn.Pos()).Filename, "_test.go") {
 				s.sources[label] = true
 			} else {
@@ -495,6 +519,13 @@ func (s *sliceFlow) result(parent *frame, call *ssa.Call, slot int) string {
 			if len(parts) > 0 {
 				return digest(parts...)
 			}
+		} else if recursive.resultSlot == slot+1 && recursiveValue(fn, map[*ssa.Function]bool{}) {
+			s.sources[label+" (recursive)"] = true
+			parts = append(parts, "recursive")
+			for _, arg := range f.args {
+				parts = append(parts, s.value(node{arg, parent}))
+			}
+			return digest(parts...)
 		} else {
 			s.issues["recursive call "+name] = true
 		}
@@ -506,7 +537,11 @@ func (s *sliceFlow) result(parent *frame, call *ssa.Call, slot int) string {
 	if c.IsInvoke() {
 		parts = append(parts, s.value(node{c.Value, parent}))
 	}
-	for _, arg := range c.Args {
+	for i, arg := range c.Args {
+		if _, local := arg.(*ssa.Alloc); local && i == 0 && bufferSnapshot(name) {
+			parts = append(parts, s.memory(node{arg, parent}, call))
+			continue
+		}
 		parts = append(parts, s.value(node{arg, parent}))
 	}
 	return digest(parts...)
@@ -569,7 +604,8 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 // Follow the def-use chain of an allocation through aliases and into
 // callees. Each edge retains the field or index being written. Stores
 // are may-definitions, including alternative paths through a branch.
-func (s *sliceFlow) memory(root node) string {
+func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
+	before := beforeRead(read)
 	parts := []string{"memory", root.v.Type().String()}
 	seen := map[node]bool{}
 	var walk func(node, string, int)
@@ -586,6 +622,9 @@ func (s *sliceFlow) memory(root node) string {
 		sub := func(v ssa.Value) string { return s.value(node{v, n.f}) }
 		next := func(v ssa.Value, suffix string) { walk(node{v, n.f}, path+suffix, depth+1) }
 		for _, ref := range *n.v.Referrers() {
+			if n.f == root.f && !before(ref) {
+				continue
+			}
 			switch r := ref.(type) {
 			case *ssa.Store:
 				if r.Addr == n.v {
@@ -623,6 +662,12 @@ func (s *sliceFlow) memory(root node) string {
 				fn := s.target(c, n.f)
 				if _, ok := r.(*ssa.Go); ok {
 					s.issues["concurrent pointer access"] = true
+				}
+				if effect, ok := s.bufferEffect(n, r, fn, path); ok {
+					if effect != "" {
+						parts = append(parts, digest(instructionOrder(r), effect))
+					}
+					continue
 				}
 				if fn == nil || len(fn.Blocks) == 0 {
 					if fn != nil && (fn.String() == "encoding/json/v2.Unmarshal" || fn.String() == "encoding/json.Unmarshal") && len(c.Args) >= 2 {
@@ -698,16 +743,7 @@ func singleDefinition(ptr ssa.Value, load *ssa.UnOp) ssa.Value {
 			return nil
 		}
 	}
-	if store == nil || !store.Block().Dominates(load.Block()) {
-		return nil
-	}
-	if store.Block() == load.Block() {
-		list := store.Block().Instrs
-		if slices.Index(list, ssa.Instruction(store)) >= slices.Index(list, ssa.Instruction(load)) {
-			return nil
-		}
-	}
-	return store.Val
+	return dominatingStore(store, load)
 }
 
 // These library operations inspect their container arguments. Do not

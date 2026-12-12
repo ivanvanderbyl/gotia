@@ -20,41 +20,123 @@ type Redundancy struct {
 
 // Comparison covers the cases run in one test binary.
 type Comparison struct {
-	Package string   `json:"package"`
-	Cases   []Case   `json:"cases"`
-	Limits  []string `json:"limits"`
-	Cover   []string `json:"suggested_cover"`
+	Package      string        `json:"package"`
+	Cases        []Case        `json:"cases"`
+	Limits       []string      `json:"limits"`
+	Cover        []string      `json:"suggested_cover"`
+	PartialFlows []PartialFlow `json:"partial_flows,omitzero"`
+}
+
+// PartialFlow records an unresolved slice shared by one or more cases.
+// Its ID covers the evidence and limits, not just the assertion hash.
+type PartialFlow struct {
+	ID        string   `json:"id"`
+	Site      string   `json:"site"`
+	Assertion string   `json:"assertion"`
+	Sources   []string `json:"sources"`
+	Limits    []string `json:"limits"`
 }
 
 // Case is one isolated leaf test. The evidence lists form its observed fingerprint.
 type Case struct {
-	Name       string        `json:"name"`
-	Status     string        `json:"status"`
-	Change     string        `json:"test_declaration_change,omitzero"`
-	Class      string        `json:"classification"`
-	CoveredBy  string        `json:"covered_by,omitzero"`
-	Functions  []string      `json:"functions"`
-	Outcomes   []string      `json:"outcomes"`
-	Fields     []string      `json:"table_values,omitzero"`
-	Checks     []string      `json:"assertion_sites,omitzero"`
-	Flows      []string      `json:"assertion_flows,omitzero"`
-	FlowLimits []string      `json:"flow_limits,omitzero"`
-	Assertions []string      `json:"assertions"`
-	Survived   []string      `json:"survived_mutants,omitzero"`
-	Kills      []string      `json:"killed_mutants"`
-	Mutations  int           `json:"mutations_run"`
-	Unique     []string      `json:"unique_evidence"`
-	Duration   time.Duration `json:"duration_ns,omitzero"`
+	Name          string        `json:"name"`
+	Status        string        `json:"status"`
+	Change        string        `json:"test_declaration_change,omitzero"`
+	Class         string        `json:"classification"`
+	CoveredBy     string        `json:"covered_by,omitzero"`
+	Functions     []string      `json:"functions"`
+	Outcomes      []string      `json:"outcomes"`
+	Fields        []string      `json:"table_values,omitzero"`
+	Rows          []string      `json:"table_rows,omitzero"`
+	Distinguishes []string      `json:"distinguishing_evidence,omitzero"`
+	Checks        []string      `json:"assertion_sites,omitzero"`
+	Flows         []string      `json:"assertion_flows,omitzero"`
+	PartialIDs    []string      `json:"partial_flow_ids,omitzero"`
+	FlowLimits    []string      `json:"flow_limits,omitzero"`
+	Assertions    []string      `json:"assertions"`
+	Survived      []string      `json:"survived_mutants,omitzero"`
+	Kills         []string      `json:"killed_mutants"`
+	Mutations     int           `json:"mutations_run"`
+	Unique        []string      `json:"unique_evidence"`
+	Duration      time.Duration `json:"duration_ns,omitzero"`
 }
 
-func (c *Case) evidence() []string {
+func (c *Case) observations() []string {
 	var all []string
-	for i, group := range [][]string{c.Functions, c.Outcomes, c.Assertions, c.Kills, c.Fields} {
+	for i, group := range [][]string{c.Functions, c.Outcomes, c.Fields, c.Rows} {
 		for _, s := range group {
-			all = append(all, []string{"call ", "observe ", "assert ", "kill ", "field "}[i]+s)
+			all = append(all, []string{"call ", "observe ", "field ", "row "}[i]+s)
 		}
 	}
 	return all
+}
+
+func (c *Case) evidence() []string {
+	all := c.observations()
+	for _, s := range c.Assertions {
+		all = append(all, "assert "+s)
+	}
+	for _, s := range c.Kills {
+		all = append(all, "kill "+s)
+	}
+	return all
+}
+
+const incompleteFlow = "incomplete data flow"
+
+// When assertion analysis is incomplete, one direction of the comparison
+// is still decidable. A covering case must have every baseline observation.
+// Intersect owner lists, rarest first, retaining an explicit certificate.
+// Never infer equality or provide a reduction from this weaker evidence.
+func (p *Comparison) distinguish() {
+	if len(p.Limits) > 0 || len(p.Cases) < 2 {
+		return
+	}
+	partial := false
+	for _, c := range p.Cases {
+		if c.Status == incompleteFlow {
+			partial = true
+		} else if c.Status != "pass" {
+			return
+		}
+	}
+	if !partial {
+		return
+	}
+	owners := map[string][]int{}
+	for i, c := range p.Cases {
+		for _, k := range c.observations() {
+			owners[k] = append(owners[k], i)
+		}
+	}
+	for i := range p.Cases {
+		c := &p.Cases[i]
+		if c.Status != incompleteFlow || len(c.Functions) == 0 || len(c.Checks) == 0 {
+			continue
+		}
+		obs := c.observations()
+		slices.SortStableFunc(obs, func(a, b string) int { return len(owners[a]) - len(owners[b]) })
+		var proof []string
+		candidates := slices.Clone(owners[obs[0]])
+		for j, key := range obs {
+			if j > 0 {
+				prev := len(candidates)
+				candidates = slices.DeleteFunc(candidates, func(other int) bool {
+					_, found := slices.BinarySearch(owners[key], other)
+					return !found
+				})
+				if len(candidates) == prev {
+					continue
+				}
+			}
+			proof = append(proof, key)
+			if len(candidates) == 1 {
+				c.Class = "distinct"
+				c.Distinguishes = proof
+				break
+			}
+		}
+	}
 }
 
 // compare indexes each observation by the tests that have it. The rarest
@@ -137,6 +219,7 @@ func (p *Comparison) compare() {
 			}
 		}
 	}
+	p.distinguish()
 	// No reduction proposal for an incomplete run.
 	if len(p.Limits) > 0 {
 		return
@@ -225,8 +308,14 @@ func (r *Redundancy) Write(w io.Writer) {
 				fmt.Fprintf(w, ", %s", c.Duration)
 			}
 			fmt.Fprintln(w)
-			for _, limit := range c.FlowLimits {
+			if len(c.Distinguishes) > 0 {
+				fmt.Fprintf(w, "    No other case has all of: %s\n", strings.Join(c.Distinguishes, ", "))
+			}
+			for _, limit := range c.FlowLimits[:min(3, len(c.FlowLimits))] {
 				fmt.Fprintf(w, "    %s\n", limit)
+			}
+			if len(c.FlowLimits) > 3 {
+				fmt.Fprintf(w, "    %d more flow limits in JSON\n", len(c.FlowLimits)-3)
 			}
 		}
 		for _, l := range p.Limits {
