@@ -747,15 +747,35 @@ reruns each leaf by its full name, including nested table rows and suite
 methods. It records the functions, arms, condition outcomes and comparison
 boundaries each case exercises in the package under test.
 
-For checks such as `if got != want { t.Fatal(got) }`, gotia follows local
-initialisers back from the checked expression. Two local names for the same
-call can match. Checking different result fields or different return slots
-counts separately. It also recognises common assert, require and suite
-calls. The JSON includes assertion locations and fingerprints. For range-row fields
-feeding these checks, it compares hashes of observed values, including
-bounded arrays, slices, maps and structs. It sorts map entries and never
-calls custom formatting methods. Unsupported or oversized values make a
-case inconclusive.
+For checks such as `if got != want { t.Fatal(got) }`, gotia builds Go SSA
+(single static assignment form) for the test binary's workspace packages.
+It uses the call stack recorded at a reached assertion to bind helper
+parameters to that invocation's arguments. It follows assignments, return
+slots, projections, branch joins, receivers, closure captures and writes
+through local aliases. It also recognises common assert, require and suite
+calls and checks in workspace helper files that import testing or testify.
+
+For example, `check(t, quote.Total)` can match a direct comparison against
+the same expected value. Passing `quote.Tax` through the same helper gives
+different evidence even if both fields currently contain the same number.
+A result from a dependency can contribute to the assertion fingerprint
+even though branch coverage and mutation probes target the package under test.
+
+The JSON field `assertion_flows` links possible sources (including result
+slots and named fields) to reached checks and their fingerprints. A flow
+is a static dependency, not proof that a particular branch ran. Calls
+outside the workspace generally contribute their identity, receiver,
+arguments and result slot. These are marked opaque. Models for common
+library operations include JSON decoding and collection comparisons.
+For range-row fields gotia records bounded digests of observed values,
+including arrays, slices, maps and structs. It sorts map entries and
+does not call custom formatting methods.
+
+When a dependency cannot be resolved reliably, `flow_limits` explains
+why. Examples include ambiguous helper calls on one line, unresolved
+dynamic calls, recursion, shared mutable state and analysis budgets.
+Those cases are inconclusive and suppress the package's suggested cover.
+The same applies to unsupported or oversized observed table values.
 
 With `--mutate`, gotia reruns **each** passing case against each non-loop
 condition it evaluated, one mutation at a time. It flips the outcome, and
@@ -784,9 +804,10 @@ isolated run time, including process startup and setup. These costs vary
 between runs and are not CI savings.
 
 **Review candidates manually.** Equal observations do not prove equivalence.
-Setup and cleanup count towards each case. Probes do not follow calls inside
-other packages. Assertion matching does not model arbitrary helpers,
-reassignments, aliases or external state. Only a subset of Go checks and
+Setup and cleanup count towards each case. Pointer writes are conservative
+and can include stores on other paths. Reflection, concurrent effects,
+third-party callbacks, external state and complex escaping aliases are
+not fully modelled. Only a subset of Go checks and
 mutations is observed. Check for distinct business examples, historical
 regressions and side effects before consolidating any tests. A failed or
 skipped baseline, timeout or crash never supplies evidence for redundancy.

@@ -37,6 +37,8 @@ type Case struct {
 	Outcomes   []string      `json:"outcomes"`
 	Fields     []string      `json:"table_values,omitzero"`
 	Checks     []string      `json:"assertion_sites,omitzero"`
+	Flows      []string      `json:"assertion_flows,omitzero"`
+	FlowLimits []string      `json:"flow_limits,omitzero"`
 	Assertions []string      `json:"assertions"`
 	Survived   []string      `json:"survived_mutants,omitzero"`
 	Kills      []string      `json:"killed_mutants"`
@@ -223,6 +225,9 @@ func (r *Redundancy) Write(w io.Writer) {
 				fmt.Fprintf(w, ", %s", c.Duration)
 			}
 			fmt.Fprintln(w)
+			for _, limit := range c.FlowLimits {
+				fmt.Fprintf(w, "    %s\n", limit)
+			}
 		}
 		for _, l := range p.Limits {
 			fmt.Fprintf(w, "  incomplete: %s\n", l)

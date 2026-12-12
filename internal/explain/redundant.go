@@ -5,6 +5,7 @@ package explain
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"go/token"
 	"io"
@@ -78,6 +79,7 @@ type execution struct {
 	elapsed     time.Duration
 	leaves      []string
 	hits        map[int]bool
+	contexts    map[int][]string
 	fields      []string
 	unsupported bool
 }
@@ -151,7 +153,24 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 			return r, err
 		}
 		r.hits = map[int]bool{}
+		r.contexts = map[int][]string{}
 		for _, s := range strings.Fields(string(data)) {
+			if strings.HasPrefix(s, "a") {
+				frames := strings.Split(s[1:], ":")
+				id, err := strconv.Atoi(frames[0])
+				if err != nil || id < 0 || id >= len(tr.probes) || tr.probes[id].kind != "assert" {
+					return r, fmt.Errorf("invalid assertion probe %q", s)
+				}
+				for i := 1; i < len(frames); i++ {
+					b, err := hex.DecodeString(frames[i])
+					if err != nil {
+						return r, err
+					}
+					frames[i] = string(b)
+				}
+				r.contexts[id] = append(r.contexts[id], strings.Join(frames[1:], "\x00"))
+				continue
+			}
 			if strings.HasPrefix(s, "v") {
 				id, hash, ok := strings.Cut(s[1:], "=")
 				k, err := strconv.Atoi(id)
@@ -242,11 +261,11 @@ func comparePackage(pkg *meta.Package, opts RedundantOptions) (*Comparison, erro
 		if c.Status == "pass" {
 			slices.Sort(r.fields)
 			c.Fields = slices.Compact(r.fields)
-			mutations := tr.decode(&c, r.hits)
+			mutations := tr.decode(&c, r.hits, r.contexts)
 			if r.unsupported {
 				c.Status = "unsupported table value"
 			}
-			if opts.Mutate && !r.unsupported {
+			if opts.Mutate && c.Status == "pass" {
 				for _, m := range mutations {
 					result, err := tr.run(name, m.env, min(opts.Timeout, 3*r.elapsed+10*time.Second))
 					if err != nil {

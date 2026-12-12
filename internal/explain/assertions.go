@@ -10,6 +10,8 @@ import (
 	"go/format"
 	"go/token"
 	"strings"
+
+	"golang.org/x/tools/go/ssa"
 )
 
 // assertionKey follows local definitions back from a checked expression.
@@ -142,16 +144,38 @@ func failureBlock(b *ast.BlockStmt) bool {
 
 // Locate conventional checks. Record a hit only if the check was reached,
 // rather than assigning every assertion in a table to every row.
-func (in *instrumented) checks() {
+func (in *instrumented) checks(a *flowIndex) {
 	fields := map[*ast.SelectorExpr]bool{}
-	marker := func(e ast.Expr) *probe {
-		return in.newProbe(probe{kind: "assert", line: in.lineOf(e.Pos()), expr: assertionKey(e, fields)})
+	marker := func(e ast.Expr, stack []ast.Node) *probe {
+		assertionKey(e, fields)
+		p := in.newProbe(probe{kind: "assert", line: in.lineOf(e.Pos())})
+		var fn *ssa.Function
+		for _, node := range stack {
+			if owner := a.owners[node]; owner != nil {
+				fn = owner
+			}
+		}
+		a.sites[p.id] = sink{fn, e}
+		return p
 	}
 	ast.PreorderStack(in.file, nil, func(n ast.Node, stack []ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.CallExpr:
+			// Table columns passed to helpers can reach a check in another file.
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+				switch sel.Sel.Name {
+				case "Run", "Log", "Logf", "Error", "Errorf", "Fatal", "Fatalf", "Skip", "Skipf":
+					return true
+				}
+			}
+			for _, arg := range x.Args {
+				if _, ok := arg.(*ast.FuncLit); !ok {
+					assertionKey(arg, fields)
+				}
+			}
 		case *ast.IfStmt:
 			if failureBlock(x.Body) {
-				p := marker(x.Cond)
+				p := marker(x.Cond, stack)
 				in.insert(p.id, x.Cond.Pos(), fmt.Sprintf("gotiaCheck(%d, ", p.id), false)
 				in.insert(p.id, x.Cond.End(), ")", true)
 			}
@@ -175,8 +199,8 @@ func (in *instrumented) checks() {
 				if name != "assert" && name != "require" && !strings.HasSuffix(name, ".Require()") && !strings.HasSuffix(name, ".Assert()") && !suiteCheck(stack, name, sel.Sel.Name) {
 					continue
 				}
-				p := marker(call)
-				in.insert(p.id, call.Pos(), fmt.Sprintf("gotiaHit(%d); ", p.id), false)
+				p := marker(call, stack)
+				in.insert(p.id, call.Pos(), fmt.Sprintf("gotiaAssert(%d,3); ", p.id), false)
 			}
 		}
 		return true
@@ -227,14 +251,36 @@ func suiteCheck(stack []ast.Node, recv, method string) bool {
 
 // Record bounded table inputs and expected values without evaluating the
 // expression twice or calling user-defined String methods.
-const fieldImports = `    gotiaFmt "fmt"
+const fieldImports = `    gotiaRuntime "runtime"
+    gotiaPath "path/filepath"
+    gotiaFmt "fmt"
     gotiaHash "crypto/sha256"
     gotiaReflect "reflect"
     gotiaSort "sort"
 `
 
 const fieldSource = `
-func gotiaCheck[T ~bool](id int, v T) T { gotiaHit(id); return v }
+func gotiaCheck[T ~bool](id int, v T) T { gotiaAssert(id,4); return v }
+
+var gotiaContexts = map[string]bool{}
+
+func gotiaAssert(id, skip int) {
+    if gotiaOS.Getenv("GOTIA_PROBE_OUT")==""{return}
+    gotiaHit(id)
+    var pcs [32]uintptr
+    count:=gotiaRuntime.Callers(skip,pcs[:])
+    frames:=gotiaRuntime.CallersFrames(pcs[:count])
+    key:="a"+gotiaStrconv.Itoa(id)
+    for {
+        frame,more:=frames.Next()
+        if frame.Function=="testing.tRunner" || frame.File==""{break}
+        key+=gotiaFmt.Sprintf(":%x",gotiaPath.Base(frame.File)+":"+gotiaStrconv.Itoa(frame.Line))
+        if !more{break}
+    }
+    gotiaMu.Lock()
+    defer gotiaMu.Unlock()
+    if gotiaOut!=nil && !gotiaContexts[key]{gotiaContexts[key]=true;gotiaOut.WriteString(key+"\n")}
+}
 
 func gotiaField[T any](id int, value T) T {
     if gotiaOS.Getenv("GOTIA_PROBE_OUT")==""{return value}

@@ -101,7 +101,7 @@ func TestOutside(t *testing.T){if shop.Fee(10)!=2{t.Fail()}}
 		"TestA": "subsumed", "TestBoth": "unique", "TestSmall": "representative", "TestSmallCopy": "duplicate",
 		"TestTable/a_[0]": "representative", "TestTable/b+": "duplicate", "TestTable/c": "unique",
 		"TestTable/nested/d": "unique", "TestSmoke": "incidental", "TestTax": "unique", "TestTotal": "unique",
-		"TestOutside": "unique",
+		"TestOutside": "subsumed",
 	} {
 		if c := cases[name]; c.Class != want {
 			t.Errorf("%s: %+v, want %s", name, c, want)

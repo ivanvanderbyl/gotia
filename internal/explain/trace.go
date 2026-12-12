@@ -6,8 +6,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"go/ast"
-	"go/parser"
-	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +23,7 @@ type trace struct {
 	dir, exe, out string
 	probes        []*probe
 	locations     []string
+	flow          *flowIndex
 }
 
 func (tr *trace) rewrite(path string) ([]byte, string, error) {
@@ -31,21 +31,19 @@ func (tr *trace) rewrite(path string) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	in := &instrumented{first: len(tr.probes), fset: token.NewFileSet(), src: src, edits: map[int][]edit{}}
-	// Resolve local identifiers in tests for the assertion slice.
-	mode := parser.ParseComments
-	test := strings.HasSuffix(path, "_test.go")
-	if !test {
-		mode |= parser.SkipObjectResolution
+	in := &instrumented{first: len(tr.probes), fset: tr.flow.prog.Fset, src: src, edits: map[int][]edit{}}
+	f := tr.flow.files[path]
+	if f == nil {
+		return nil, "", fmt.Errorf("missing syntax for %s", path)
 	}
-	f, err := parser.ParseFile(in.fset, path, src, mode)
-	if err != nil {
-		return nil, "", err
-	}
+	test := strings.HasSuffix(path, "_test.go") || tr.flow.deps[path] != ""
 	in.file = f
 	file := filepath.Base(path)
+	if pkg := tr.flow.deps[path]; pkg != "" {
+		file = pkg + "/" + file
+	}
 	if test {
-		in.checks()
+		in.checks(tr.flow)
 		for _, p := range in.probes {
 			tr.locations = append(tr.locations, fmt.Sprintf("%s:%d", file, p.line))
 		}
@@ -75,7 +73,11 @@ func (tr *trace) rewrite(path string) ([]byte, string, error) {
 // buildTrace instruments the package once, including checks in both test
 // packages. Fail on unsupported probes instead of comparing partial traces.
 func buildTrace(tmp string, pkg *meta.Package, flags []string) (*trace, error) {
-	tr := &trace{dir: pkg.Dir, exe: filepath.Join(tmp, "cases.test"), out: filepath.Join(tmp, "observations")}
+	flow, err := loadFlow(pkg.Dir, pkg.Path(), flags)
+	if err != nil {
+		return nil, err
+	}
+	tr := &trace{flow: flow, dir: pkg.Dir, exe: filepath.Join(tmp, "cases.test"), out: filepath.Join(tmp, "observations")}
 	replace := map[string]string{}
 	put := func(name string, data []byte) error {
 		dest := filepath.Join(tmp, name)
@@ -94,6 +96,36 @@ func buildTrace(tmp string, pkg *meta.Package, flags []string) (*trace, error) {
 		if err := put(name, data); err != nil {
 			return nil, err
 		}
+	}
+	// Test support libraries in other workspace packages may contain sinks.
+	helpers := map[string]string{}
+	for _, path := range slices.Sorted(maps.Keys(flow.deps)) {
+		before := len(tr.probes)
+		data, name, err := tr.rewrite(path)
+		if err != nil {
+			return nil, err
+		}
+		if before == len(tr.probes) {
+			continue
+		}
+		dest := filepath.Join(tmp, fmt.Sprintf("helper%d.go", before))
+		if err := os.WriteFile(dest, data, 0600); err != nil {
+			return nil, err
+		}
+		replace[path] = dest
+		helpers[filepath.Dir(path)] = name
+	}
+	for dir, name := range helpers {
+		path := filepath.Join(dir, "gotia_redundant_helper.go")
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return nil, fmt.Errorf("cannot overlay %s", path)
+		}
+		dest := filepath.Join(tmp, fmt.Sprintf("support%d.go", len(replace)))
+		data := fmt.Appendf(nil, supportSource, name, fieldImports, len(tr.probes)*outcomeSlots)
+		if err := os.WriteFile(dest, append(data, fieldSource...), 0600); err != nil {
+			return nil, err
+		}
+		replace[path] = dest
 	}
 	for pkgName, name := range support {
 		// A non-test support file is needed by the ordinary package when an
@@ -131,7 +163,7 @@ type mutation struct{ env, description string }
 
 // decode translates process-local probe numbers into source evidence. The
 // probe ID distinguishes two conditions or arms on the same line.
-func (tr *trace) decode(c *Case, seen map[int]bool) []mutation {
+func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) []mutation {
 	var mutations []mutation
 	for _, p := range tr.probes {
 		hit := func(outcome int) bool { return seen[p.id*outcomeSlots+outcome] }
@@ -142,8 +174,21 @@ func (tr *trace) decode(c *Case, seen map[int]bool) []mutation {
 		key := fmt.Sprintf("%s #%d", loc, p.id)
 		switch p.kind {
 		case "assert":
-			c.Assertions = append(c.Assertions, p.expr)
-			c.Checks = append(c.Checks, loc+" "+p.expr)
+			if len(contexts[p.id]) == 0 {
+				c.FlowLimits = append(c.FlowLimits, "missing assertion context")
+			}
+			slices.Sort(contexts[p.id])
+			for _, context := range contexts[p.id] {
+				hash, sources, issues := tr.flow.analyse(p.id, context)
+				c.Assertions = append(c.Assertions, hash)
+				c.Checks = append(c.Checks, loc+" "+hash)
+				for _, source := range sources {
+					c.Flows = append(c.Flows, source+" -> "+loc+" "+hash)
+				}
+				for _, issue := range issues {
+					c.FlowLimits = append(c.FlowLimits, loc+" "+issue)
+				}
+			}
 		case kindEntry:
 			c.Functions = append(c.Functions, loc)
 		case kindArm:
@@ -162,6 +207,13 @@ func (tr *trace) decode(c *Case, seen map[int]bool) []mutation {
 				}
 			}
 		}
+	}
+	for _, list := range []*[]string{&c.Flows, &c.FlowLimits, &c.Checks} {
+		slices.Sort(*list)
+		*list = slices.Compact(*list)
+	}
+	if len(c.FlowLimits) > 0 {
+		c.Status = "incomplete data flow"
 	}
 	slices.Sort(c.Assertions)
 	c.Assertions = slices.Compact(c.Assertions)
