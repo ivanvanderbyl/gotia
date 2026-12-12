@@ -292,3 +292,68 @@ func bufferSnapshot(name string) bool {
 	}
 	return false
 }
+
+// libraryEffect describes the state transferred by a library call. Only
+// the destination may be changed. Source positions are kept in argument
+// order, including optional decoder settings and callback inputs.
+type libraryEffect struct {
+	destination int
+	writes      bool
+}
+
+// effectFor caches models by the resolved function, including generic
+// instances. Keep ordering effects on sorted slices and data dependencies
+// on the receiver of a stateful scanner.
+func (a *flowIndex) effectFor(fn *ssa.Function) (libraryEffect, bool) {
+	if fn == nil {
+		return libraryEffect{}, false
+	}
+	if fn.Origin() != nil {
+		fn = fn.Origin()
+	}
+	if effect, ok := a.effects[fn]; ok {
+		return effect, true
+	}
+	var effect libraryEffect
+	switch fn.String() {
+	case "encoding/json/v2.Unmarshal", "encoding/json.Unmarshal", "encoding/json/v2.UnmarshalDecode":
+		effect = libraryEffect{1, true}
+	case "(*go/scanner.Scanner).Init", "slices.Sort", "slices.Reverse", "sort.Ints", "sort.Strings", "sort.Float64s":
+		effect = libraryEffect{0, true}
+	case "(*go/scanner.Scanner).Scan":
+		// Scan advances the cursor. Retain the position of each scan.
+		effect = libraryEffect{0, true}
+	case "os/exec.Command", "os/exec.CommandContext":
+		// Constructor copies argument strings. The command's external
+		// execution and its output are still opaque.
+	default:
+		return effect, false
+	}
+	a.effects[fn] = effect
+	return effect, true
+}
+
+func (s *sliceFlow) libraryWrite(n node, r ssa.CallInstruction, fn *ssa.Function, path string) (string, bool) {
+	e, ok := s.effectFor(fn)
+	if !ok {
+		return "", false
+	}
+	args := r.Common().Args
+	if !e.writes {
+		return "", true
+	}
+	if len(args) <= e.destination {
+		return "", false
+	}
+	if args[e.destination] != n.v {
+		return "", true
+	}
+	parts := []string{path, fn.String(), instructionOrder(r), s.guards(r.Block(), n.f)}
+	for i, arg := range args {
+		if i != e.destination {
+			parts = append(parts, s.value(node{arg, n.f}))
+		}
+	}
+	s.sources[fn.String()+" write"] = true
+	return digest(parts...), true
+}

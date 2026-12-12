@@ -767,7 +767,19 @@ is a static dependency. It does not prove that a particular branch ran.
 Calls outside the workspace generally contribute their identity, receiver,
 arguments and result slot. These are marked opaque. Models for common
 library operations include JSON decoding, collection comparisons and
-writes into local `strings.Builder` and `bytes.Buffer` values.
+writes into local `strings.Builder` and `bytes.Buffer` values. The analysis
+also follows JSON decoder destinations, scanner inputs and diagnostics,
+and in-place sorting of local slices.
+
+For straight-line functions with scalar results, gotia caches which
+arguments contribute to each return slot. It reuses a result within an
+assertion only when the contributing argument fingerprints match.
+Branches, pointer reads and dynamic dispatch still use the full traversal.
+
+For a fresh local channel, gotia can follow a primitive value from one send
+to one receive, including a send in a directly called goroutine. It must
+account for all uses of that channel. Multiple sends, unknown consumers,
+channel closure and selects prevent this shortcut.
 
 For recursive functions that only compute values, gotia can link a call
 back to the same result slot and track its transformed arguments. Unknown

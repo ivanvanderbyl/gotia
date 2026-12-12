@@ -33,6 +33,8 @@ type flowIndex struct {
 	sites     map[int]sink
 	deps      map[string]string
 	cache     map[flowContext]flowResult
+	transfers map[resultSlot]transfer
+	effects   map[*ssa.Function]libraryEffect
 }
 type flowContext struct {
 	id    int
@@ -84,7 +86,9 @@ func loadFlow(dir, path string, flags []string) (*flowIndex, error) {
 	prog, _ := ssautil.Packages(local, ssa.GlobalDebug|ssa.InstantiateGenerics)
 	prog.Build()
 	a := &flowIndex{
-		cache: map[flowContext]flowResult{}, prog: prog, literals: map[*types.Var]string{}, constants: map[ast.Expr]*ssa.Const{}, files: map[string]*ast.File{},
+		prog: prog, effects: map[*ssa.Function]libraryEffect{}, transfers: map[resultSlot]transfer{},
+		cache: map[flowContext]flowResult{}, literals: map[*types.Var]string{},
+		constants: map[ast.Expr]*ssa.Const{}, files: map[string]*ast.File{},
 		owners: map[ast.Node]*ssa.Function{}, refs: map[ast.Expr]ssa.Value{},
 		rows: map[ssa.Value]string{}, calls: map[string][]ssa.CallInstruction{},
 		sites: map[int]sink{}, deps: map[string]string{},
@@ -157,7 +161,8 @@ type frame struct {
 	bindings   []ssa.Value
 	captured   *frame
 	receiver   node
-	resultSlot int // one-based, zero outside a return slice
+	callback   []ssa.Value // inputs to a library-supplied callback argument
+	resultSlot int         // one-based, zero outside a return slice
 }
 type node struct {
 	v ssa.Value
@@ -213,6 +218,7 @@ type sliceFlow struct {
 	active          map[node]bool
 	sources, issues map[string]bool
 	steps           int
+	applied         map[application]string
 }
 
 func digest(parts ...string) string {
@@ -358,6 +364,13 @@ func (s *sliceFlow) visit(n node) string {
 		s.issues["unresolved closure capture"] = true
 		return digest(v.Name())
 	case *ssa.Parameter:
+		if len(n.f.callback) > 0 {
+			parts := []string{"callback", v.Type().String(), fmt.Sprint(slices.Index(v.Parent().Params, v))}
+			for _, arg := range n.f.callback {
+				parts = append(parts, s.value(node{arg, n.f.parent}))
+			}
+			return digest(parts...)
+		}
 		if !strings.HasPrefix(v.Parent().Name(), "Test") && v.Type().String() != "*testing.T" {
 			s.issues["unbound parameter in "+v.Parent().String()] = true
 		}
@@ -400,6 +413,9 @@ func (s *sliceFlow) visit(n node) string {
 			}
 		}
 		if v.Op == token.ARROW {
+			if key, ok := s.receive(v, n.f); ok {
+				return key
+			}
 			s.issues["channel receive"] = true
 		}
 		return digest(v.Op.String(), sub(v.X))
@@ -500,25 +516,10 @@ func (s *sliceFlow) result(parent *frame, call *ssa.Call, slot int) string {
 			}
 		}
 		if recursive == nil {
-			if !strings.HasSuffix(s.prog.Fset.Position(fn.Pos()).Filename, "_test.go") {
-				s.sources[label] = true
-			} else {
-				parts = nil
-			} // transparent test adapters
-			for _, b := range fn.Blocks {
-				if r, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return); ok && slot < len(r.Results) {
-					parts = append(parts, s.value(node{r.Results[slot], f}))
-					if guard := s.guards(b, f); guard != digest() {
-						parts = append(parts, guard)
-					}
-				}
+			if key, ok := s.apply(resultSlot{fn, slot}, f); ok {
+				return key
 			}
-			if len(parts) == 1 && strings.HasSuffix(s.prog.Fset.Position(fn.Pos()).Filename, "_test.go") {
-				return parts[0]
-			}
-			if len(parts) > 0 {
-				return digest(parts...)
-			}
+			return s.returnKey(f, slot)
 		} else if recursive.resultSlot == slot+1 && recursiveValue(fn, map[*ssa.Function]bool{}) {
 			s.sources[label+" (recursive)"] = true
 			parts = append(parts, "recursive")
@@ -538,11 +539,39 @@ func (s *sliceFlow) result(parent *frame, call *ssa.Call, slot int) string {
 		parts = append(parts, s.value(node{c.Value, parent}))
 	}
 	for i, arg := range c.Args {
-		if _, local := arg.(*ssa.Alloc); local && i == 0 && bufferSnapshot(name) {
+		if _, local := arg.(*ssa.Alloc); local && i == 0 && (bufferSnapshot(name) || name == "(*go/scanner.Scanner).Scan") {
 			parts = append(parts, s.memory(node{arg, parent}, call))
 			continue
 		}
 		parts = append(parts, s.value(node{arg, parent}))
+	}
+	return digest(parts...)
+}
+
+func (s *sliceFlow) returnKey(f *frame, slot int) string {
+	fn := f.fn
+	label := fmt.Sprintf("%s result[%d]", fn, slot)
+	test := strings.HasSuffix(s.prog.Fset.Position(fn.Pos()).Filename, "_test.go")
+	var parts []string
+	if !test {
+		s.sources[label] = true
+		parts = append(parts, label)
+	}
+	returns := 0
+	for _, b := range fn.Blocks {
+		if r, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return); ok && slot < len(r.Results) {
+			returns++
+			parts = append(parts, s.value(node{r.Results[slot], f}))
+			if guard := s.guards(b, f); guard != digest() {
+				parts = append(parts, guard)
+			}
+		}
+	}
+	if returns == 0 {
+		s.issues["missing return in "+fn.String()] = true
+	}
+	if test && len(parts) == 1 {
+		return parts[0]
 	}
 	return digest(parts...)
 }
@@ -558,6 +587,8 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 	var frames []*frame
 	for _, use := range *v.Referrers() {
 		switch u := use.(type) {
+		case *ssa.ChangeType:
+			frames = append(frames, s.closureFrames(u, env, target, depth+1)...)
 		case *ssa.Store:
 			if _, ok := u.Addr.(*ssa.Alloc); ok && u.Val == v {
 				frames = append(frames, s.closureFrames(u.Addr, env, target, depth+1)...)
@@ -576,7 +607,6 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 				}
 			}
 		case ssa.CallInstruction:
-
 			cl, ok := target.v.(*ssa.MakeClosure)
 			if !ok {
 				continue
@@ -588,6 +618,10 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 				cf.captured = target.f
 				cf.bindings = cl.Bindings
 				frames = append(frames, cf)
+			case u.Common().StaticCallee() != nil && u.Common().StaticCallee().String() == "(*go/scanner.Scanner).Init" && len(u.Common().Args) == 5 && u.Common().Args[3] == v:
+				// Scanner supplies a token position and a diagnostic for
+				// this source file. Both depend on the scan inputs.
+				frames = append(frames, &frame{fn: fn, parent: env, captured: target.f, bindings: cl.Bindings, callback: u.Common().Args[1:3]})
 			case fn.Synthetic == "range-over-func yield":
 				// Iterator results depend on the input sequence.
 				cf := &frame{fn: fn, parent: env, captured: target.f, bindings: cl.Bindings}
@@ -670,9 +704,9 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 					continue
 				}
 				if fn == nil || len(fn.Blocks) == 0 {
-					if fn != nil && (fn.String() == "encoding/json/v2.Unmarshal" || fn.String() == "encoding/json.Unmarshal") && len(c.Args) >= 2 {
-						if n.v == c.Args[1] {
-							parts = append(parts, digest(path, fn.String(), sub(c.Args[0])))
+					if effect, ok := s.libraryWrite(n, r, fn, path); ok {
+						if effect != "" {
+							parts = append(parts, effect)
 						}
 						continue
 					}
