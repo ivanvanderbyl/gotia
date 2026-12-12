@@ -81,6 +81,7 @@ pin `v0.1.0`.
 | `gotia audit` | Compare a plan with a run of every test, and list failures the plan leaves out. |
 | `gotia verify` | Check the analysis of a repository against what its tests execute. |
 | `gotia explain` | Report which branches and conditions of one function the tests exercise. |
+| `gotia redundant` | Compare the behaviour, assertions and mutation kills of individual test cases. |
 | `gotia config` | Add rules to `.gotia.json` and remove them. |
 
 Run `gotia <command> -h` for the flags of a command.
@@ -720,6 +721,165 @@ tests, starting with the package of the function. Change the limits with
 `--max-packages` and `--max-tests`. The report says how many tests it did not
 run.
 
+## Compare test cases with `gotia redundant`
+
+Run this on a small package first. It executes tests, including their setup
+and side effects. It never edits a test or skips one in a plan.
+
+```bash
+gotia redundant ./internal/fee
+gotia redundant --base origin/main ./...
+gotia redundant --mutate --json redundancy.json ./internal/fee
+```
+
+The comparison is within each test binary. With `--base`, gotia uses the
+ordinary cumulative plan to pick **packages**, then includes their unchanged
+tests as peers. For example, if a new test checks the same result as an
+existing test, the report can point at the existing one even when the plan
+would only run the new one. Where the plan identifies added or modified
+top-level tests, their rows carry that declaration's change. This compares
+the current cases with each other, without running the base revision.
+
+gotia builds once per package with an overlay that uses the branch and
+boundary probes from [explain](#find-untested-branches-with-gotia-explain).
+It runs each Test function in isolation. When it discovers subtests, it
+reruns each leaf by its full name, including nested table rows and suite
+methods. It records the functions, arms, condition outcomes and comparison
+boundaries each case exercises in the package under test.
+
+For checks such as `if got != want { t.Fatal(got) }`, gotia builds Go SSA
+(single static assignment form) for the test binary's workspace packages.
+It uses the call stack recorded at a reached assertion to bind helper
+parameters to that invocation's arguments. It follows assignments, return
+slots, projections, branch joins, receivers, closure captures and writes
+through local aliases. It also recognises common assert, require and suite
+calls and checks in workspace helper files that import testing or testify.
+
+For example, `check(t, quote.Total)` can match a direct comparison against
+the same expected value. Passing `quote.Tax` through the same helper gives
+different evidence even if both fields currently contain the same number.
+A result from a dependency can contribute to the assertion fingerprint
+even though branch coverage and mutation probes target the package under test.
+
+In JSON, `assertion_flows` links possible sources (including result slots
+and named fields) to reached checks and their fingerprints. For checks
+with more than 64 sources, follow each `shared_flow_ids` entry to the
+matching `id` in the package's `shared_flows`. Each entry contains the
+site, assertion fingerprint and sorted source list. A case can use both
+forms. A flow is a static dependency. It does not prove that a particular
+branch ran.
+
+Calls outside the workspace generally contribute their identity, receiver,
+arguments and result slot. These are marked opaque. Models for common
+library operations include JSON decoding, collection comparisons and
+writes into local `strings.Builder` and `bytes.Buffer` values. The analysis
+also follows JSON decoder destinations, scanner inputs and diagnostics,
+and in-place sorting of local slices. For a local SHA-256, SHA-512 or
+FNV hash, it tracks writes before `Sum`, including writes through helper
+parameters and captured variables. An unknown escape prevents this
+shortcut. Gob encoders writing to a local buffer and the Go type checker's
+diagnostic and import callbacks also have explicit models.
+
+For straight-line functions with scalar results, gotia caches which
+arguments contribute to each return slot. It reuses a result within an
+assertion only when the contributing argument fingerprints match.
+Branches, pointer reads and dynamic dispatch still use the full traversal.
+Within an assertion, repeated visits to the same call site from the same
+caller share one set of bindings. A closure in a single-assignment cell
+can be resolved through captures. For a constructor that stores a callback
+on a fresh receiver, gotia follows that receiver to calls of the field,
+including through `sync.Once.Do` and `sync.WaitGroup.Go` closures.
+Reassignment or escape prevents the field binding.
+
+For a fresh local channel, gotia can follow a primitive value from one send
+to one receive, including a send in a directly called goroutine. It must
+account for all uses of that channel. Multiple sends, unknown consumers,
+channel closure and selects prevent this shortcut.
+
+A separate model covers a local channel with one worker function launched
+using `WaitGroup.Go`, a single send site, and a read after `Wait` and
+`close`. The worker can run for each loop iteration. The result depends
+on the possible sends and their conditions, including the possibility of
+reading the zero value. Gotia makes no prediction about scheduling or
+which worker finishes first. Tracking lock operations does not establish
+race freedom.
+
+For recursive functions that only compute values, gotia can link a call
+back to the same result slot and track its transformed arguments. Unknown
+calls, shared writes and unsupported parameter types prevent this shortcut.
+For private literal globals, gotia checks uses across the package, including
+initialisers and tests, before treating data as read-only.
+
+For range tables, `table_values` holds bounded digests of observed fields.
+`table_rows` preserves combinations of fields read in the same iteration.
+For example, rows (1, 3) and (2, 4) are distinguishable from (1, 4) and
+(2, 3), even though the column values match. Row order and repeated
+identical readings do not affect comparison. Gotia sorts map entries and
+does not call custom formatting methods.
+
+For table values under a directory returned by an instrumented
+`testing.T.TempDir` call, gotia hashes the directory's creation order
+and relative path. This keeps the random root out of the report and
+preserves separate roots and filenames. The test sees the original path.
+Other sources of randomness, including concurrent allocation order, can
+still change the evidence.
+
+When a dependency cannot be resolved reliably, `flow_limits` explains why.
+`partial_flow_ids` links to the package's `partial_flows`, where each
+unresolved check, source list and set of limits is recorded once. Gotia
+excludes such cases from duplicate and subsumption matches and skips
+their mutation runs. Any incomplete flow suppresses the package's
+suggested cover.
+
+Even with incomplete data flow, a single covering test must contain all
+of the case's observed functions, branch outcomes and table evidence.
+After a complete baseline run, gotia intersects the lists of cases sharing
+these observations. If only the case itself remains, `distinguishing_evidence`
+lists the observations that ruled out every peer. This one-way check is
+disabled for limited runs, unsuccessful baselines and unsupported table
+values. Complete cases marked `overlapping` also retain this evidence when
+available. Collective coverage can miss a combination of observations
+that only one test exercises. A partial match never establishes redundancy.
+
+With `--mutate`, gotia reruns each passing case with complete flows against
+each non-loop condition the case evaluated, one mutation at a time. It
+flips the outcome and changes strictness in a separate run when an ordering
+comparison saw equal operands.
+Only an attributed failure of that case counts as a kill. This can take
+many more invocations than an ordinary test run. Use `--max-tests N` to
+limit the cases per package (default all). Discovery can still execute the
+whole parent. `--timeout` bounds individual runs (default two minutes).
+
+| Classification | Interpretation within the observations |
+|---|---|
+| `duplicate` | Same evidence as the named representative. |
+| `representative` | First of a set of equal cases, preferring unchanged tests. |
+| `subsumed` | Another single case contains all its evidence and more. |
+| `overlapping` | Other cases collectively cover it but no single case does. |
+| `unique` | At least one observation belongs only to this case. |
+| `distinct` | Assertion flow is incomplete, but no single peer contains all the observed runtime evidence. |
+| `incidental` | Reached code without a recognised assertion or mutation kill. |
+| `inconclusive` | Unreliable execution, missing probes or unresolved evidence with a possible covering peer. |
+
+`--json FILE` writes the evidence and a suggested cover. Use `--json -` for
+JSON on standard output. The cover is a greedy estimate of which cases
+preserve the union of observations. It keeps incidental and unobserved cases
+and is withheld for limited or unsuccessful runs. By default each case has
+equal cost. `--timings` includes elapsed nanoseconds and weights the cover by
+isolated run time, including process startup and setup. These costs vary
+between runs and are not CI savings.
+
+**Review candidates manually.** Equal observations do not prove equivalence.
+Setup and cleanup count towards each case. Pointer writes are conservative
+and can include stores on other paths. Reflection, concurrent effects,
+third-party callbacks, external state and complex escaping aliases are
+not fully modelled. Only a subset of Go checks and mutations is observed.
+Check for distinct business examples, historical
+regressions and side effects before consolidating any tests. A failed or
+skipped baseline, timeout or crash never supplies evidence for redundancy.
+The command is advisory. Reported results exit 0, argument or analysis
+errors exit 2. Continue to run the tests normally.
+
 ## Use gotia as a library
 
 ```go
@@ -732,7 +892,7 @@ for _, line := range plan.Lines(false) {
 }
 ```
 
-`gotia.Verify`, `gotia.Explain`, `gotia.Audit` and `gotia.OpenConfig` are the
+`gotia.Verify`, `gotia.Explain`, `gotia.Redundant`, `gotia.Audit` and `gotia.OpenConfig` are the
 library forms of the other commands.
 
 ## Limits

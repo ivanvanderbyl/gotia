@@ -79,6 +79,12 @@ const usage = `Usage:
     that the analysis says it cannot reach. Exits with status 1 if there is
     one, because selection could then skip a test it should not.
 
+  gotia redundant [flags] [packages]
+
+    Compare individual test cases for overlapping behaviour and assertions.
+    --base limits the packages to those selected by the change. --mutate
+    compares the regressions each case detects. This is advisory only.
+
   gotia explain [flags] file.go:line [packages]
 
     Says how well the tests exercise the function around that line: which
@@ -137,6 +143,8 @@ func main() {
 		os.Exit(runVerify(os.Args[2:]))
 	case "audit":
 		os.Exit(runAudit(os.Args[2:]))
+	case "redundant":
+		os.Exit(runRedundant(os.Args[2:]))
 	case "explain":
 		os.Exit(runExplain(os.Args[2:]))
 	case "config":
@@ -789,4 +797,49 @@ func configLines(c *gotia.Config) []string {
 		}
 	}
 	return lines
+}
+
+func runRedundant(args []string) int {
+	fs := flag.NewFlagSet("redundant", flag.ContinueOnError)
+	var opts gotia.RedundantOptions
+	fs.StringVar(&opts.Dir, "C", ".", "directory where the go command runs")
+	fs.StringVar(&opts.Base, "base", "", "compare all cases in the packages selected against this git revision")
+	fs.DurationVar(&opts.Timeout, "timeout", 2*time.Minute, "time limit per test invocation")
+	fs.IntVar(&opts.MaxTests, "max-tests", 0, "maximum leaf cases per package, zero for all")
+	fs.BoolVar(&opts.Mutate, "mutate", false, "compare per-case condition and boundary mutations")
+	fs.BoolVar(&opts.Timings, "timings", false, "include isolated durations and weight the cover by measured cost")
+	tags := fs.String("tags", "", "build tags, as for go test -tags")
+	quiet := fs.Bool("q", false, "suppress progress")
+	output := fs.String("json", "", "write JSON to this file, or - for standard output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *tags != "" {
+		opts.BuildFlags = []string{"-tags=" + *tags}
+	}
+	if !*quiet {
+		opts.Log = os.Stderr
+	}
+	opts.Patterns = fs.Args()
+	rep, err := gotia.Redundant(opts)
+	if err == nil && *output != "" {
+		var data []byte
+		data, err = json.Marshal(rep, json.Deterministic(true), jsontext.WithIndent("  "))
+		if err == nil {
+			data = append(data, '\n')
+			if *output == "-" {
+				_, err = os.Stdout.Write(data)
+			} else {
+				err = os.WriteFile(*output, data, 0644)
+			}
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gotia: redundant: %v\n", err)
+		return 2
+	}
+	if *output != "-" {
+		rep.Write(os.Stdout)
+	}
+	return 0
 }
