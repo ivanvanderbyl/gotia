@@ -172,6 +172,16 @@ func (in *instrumented) checks(a *flowIndex) {
 	ast.PreorderStack(in.file, nil, func(n ast.Node, stack []ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.CallExpr:
+			// Record roots from actual testing calls only. A user method
+			// named TempDir may return a meaningful, fixed input.
+			if call, ok := a.refs[x].(*ssa.Call); ok {
+				fn := call.Common().StaticCallee()
+				if fn != nil && fn.Name() == "TempDir" && fn.Pkg != nil && fn.Pkg.Pkg.Path() == "testing" {
+					p := in.newProbe(probe{kind: "tempdir", line: in.lineOf(x.Pos())})
+					in.insert(p.id, x.Pos(), "gotiaTempDir(", false)
+					in.insert(p.id, x.End(), ")", true)
+				}
+			}
 			// Table columns passed to helpers can reach a check in another file.
 			if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
 				switch sel.Sel.Name {
@@ -322,6 +332,31 @@ func gotiaAssert(id, skip int) {
     if gotiaOut!=nil && !gotiaContexts[key]{gotiaContexts[key]=true;gotiaOut.WriteString(key+"\n")}
 }
 
+// Register the exact returned roots and their symlink-resolved names.
+// Ordinals distinguish two directories created during the same run.
+// Nothing changes the paths passed to the application.
+var gotiaRoots [][2]string
+func gotiaTempDir(dir string) string {
+    if gotiaOS.Getenv("GOTIA_PROBE_OUT")==""{return dir}
+    canonical,_:=gotiaPath.EvalSymlinks(dir)
+    gotiaMu.Lock()
+    gotiaRoots=append(gotiaRoots,[2]string{dir,canonical})
+    gotiaMu.Unlock()
+    return dir
+}
+
+func gotiaRelative(value string)(int,string){
+    gotiaMu.Lock()
+    defer gotiaMu.Unlock()
+    for i:=len(gotiaRoots)-1;i>=0;i--{
+        for _,root:=range gotiaRoots[i]{
+            if len(root)==0 || len(value)<len(root) || value[:len(root)]!=root{continue}
+            if len(value)==len(root)||gotiaOS.IsPathSeparator(value[len(root)]){return i+1,value[len(root):]}
+        }
+    }
+    return 0,value
+}
+
 var gotiaRowCounter gotiaAtomic.Uint64
 
 func gotiaNextRow(scope int) string {
@@ -357,7 +392,10 @@ func gotiaDigest(v gotiaReflect.Value, depth int, remaining *int) string {
     case gotiaReflect.Complex64,gotiaReflect.Complex128:gotiaFmt.Fprint(h,v.Complex())
     case gotiaReflect.String:
         if v.Len()>65536{return ""}
-        gotiaFmt.Fprint(h,v.String())
+        if id,tail:=gotiaRelative(v.String());id!=0{
+            h.Reset()
+            gotiaFmt.Fprintf(h,"tempdir/%q/%d:%s",v.Type().String(),id,tail)
+        }else{gotiaFmt.Fprint(h,v.String())}
     case gotiaReflect.Interface,gotiaReflect.Pointer:
         if !v.IsNil(){
             d:=child(v.Elem())

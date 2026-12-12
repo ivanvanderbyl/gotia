@@ -134,3 +134,54 @@ func TestScanB(t *testing.T){if len(Scan("two"))!=3{t.Fail()}}
 		t.Error("non-deterministic effect report")
 	}
 }
+
+func TestTempDirEvidence(t *testing.T) {
+	dir := module(t, map[string]string{
+		"names.go": `package shop
+func Nonempty(s string)bool{return s!=""}
+`,
+		"names_test.go": `package shop
+import("testing";"path/filepath")
+type fixed string
+func(f fixed) TempDir()string{return string(f)}
+func TestPaths(t *testing.T){
+ root:=t.TempDir()
+ real,err:=filepath.EvalSymlinks(root)
+ if err!=nil{t.Fatal(err)}
+ other:=t.TempDir()
+ for _,tc:=range []struct{name,path string}{
+ {"first",filepath.Join(root,"x")},{"same",filepath.Join(real,"x")},{"other",filepath.Join(other,"x")},{"file",filepath.Join(real,"y")},
+ {"fixed-a",fixed("one").TempDir()},{"fixed-b",fixed("two").TempDir()},
+ }{
+ t.Run(tc.name,func(t *testing.T){if !Nonempty(tc.path){t.Fail()}})
+ }
+}
+`,
+	})
+	run := func() *Redundancy {
+		r, err := Redundant(RedundantOptions{Dir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	a, b := run(), run()
+	if !reflect.DeepEqual(a, b) {
+		t.Error("temporary directory leaked into fingerprints")
+	}
+	if len(a.Packages[0].Cases) != 6 {
+		t.Fatal("missing rows")
+	}
+	for _, c := range a.Packages[0].Cases {
+		want := "unique"
+		switch c.Name {
+		case "TestPaths/first":
+			want = "representative"
+		case "TestPaths/same":
+			want = "duplicate"
+		}
+		if c.Class != want {
+			t.Errorf("%+v, want %s", c, want)
+		}
+	}
+}

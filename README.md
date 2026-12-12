@@ -794,6 +794,13 @@ For example, rows (1, 3) and (2, 4) are distinguishable from (1, 4) and
 identical readings do not affect comparison. Gotia sorts map entries and
 does not call custom formatting methods.
 
+For table values under a directory returned by an instrumented
+`testing.T.TempDir` call, gotia hashes the directory's creation order
+and relative path. This keeps the random root out of the report and
+preserves separate roots and filenames. The test sees the original path.
+Other sources of randomness, including concurrent allocation order, can
+still change the evidence.
+
 When a dependency cannot be resolved reliably, `flow_limits` explains why.
 `partial_flow_ids` links to the package's `partial_flows`, where each
 unresolved check, source list and set of limits is recorded once. Gotia
