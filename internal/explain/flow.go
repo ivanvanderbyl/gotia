@@ -30,6 +30,7 @@ type flowIndex struct {
 	constants       map[ast.Expr]*ssa.Const
 	literals        map[*types.Var]string
 	tables          map[*ast.RangeStmt]bool
+	info            map[*ast.File]*types.Info
 	methods         map[*ast.SelectorExpr]bool
 	rows            map[ssa.Value]rowInput
 	calls           map[string][]ssa.CallInstruction
@@ -102,7 +103,7 @@ func loadFlow(dir, path string, flags []string) (*flowIndex, error) {
 		cache: map[flowContext]flowResult{}, literals: map[*types.Var]string{},
 		constants: map[ast.Expr]*ssa.Const{}, files: map[string]*ast.File{},
 		owners: map[ast.Node]*ssa.Function{}, refs: map[ast.Expr]ssa.Value{},
-		tables: map[*ast.RangeStmt]bool{}, methods: map[*ast.SelectorExpr]bool{},
+		tables: map[*ast.RangeStmt]bool{}, methods: map[*ast.SelectorExpr]bool{}, info: map[*ast.File]*types.Info{},
 		rows: map[ssa.Value]rowInput{}, calls: map[string][]ssa.CallInstruction{},
 		sites: map[int]sink{}, deps: map[string]string{},
 	}
@@ -121,6 +122,7 @@ func loadFlow(dir, path string, flags []string) (*flowIndex, error) {
 		for _, file := range p.Syntax {
 			name := prog.Fset.PositionFor(file.Pos(), false).Filename
 			a.files[name] = file
+			a.info[file] = p.TypesInfo
 			if strings.HasSuffix(name, "_test.go") {
 				for node := range ast.Preorder(file) {
 					if loop, ok := node.(*ast.RangeStmt); ok {

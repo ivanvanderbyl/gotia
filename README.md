@@ -813,7 +813,10 @@ tests, before treating the value as read-only. An escaped pattern or
 a call to `Longest` rules out that shortcut. For error sentinels created
 with `errors.New` and a constant message, it checks assignments and
 address-taking across the loaded module graph, including external tests.
-The fingerprint preserves each sentinel's identity.
+The fingerprint preserves each sentinel's identity. Gotia also recognises
+private string sets and IP networks built once from constants or private
+literal slices. The builder, its inputs and all consumers must pass the
+read-only checks.
 
 The analysis tracks changes made by `copy`, `delete` and `clear`. For a
 supported hash, `io.Copy` can contribute the contents of a fresh
@@ -851,21 +854,43 @@ excludes such cases from duplicate and subsumption matches and skips
 their mutation runs. Any incomplete flow suppresses the package's
 suggested cover.
 
-Even with incomplete data flow, a single covering test must contain all
-of the case's observed functions, branch outcomes and table evidence.
-After a complete baseline run, gotia intersects the lists of cases sharing
-these observations. If only the case itself remains, `distinguishing_evidence`
-lists the observations that ruled out every peer. This one-way check is
-disabled for limited runs, unsuccessful baselines and unsupported table
-values. Complete cases marked `overlapping` also retain this evidence when
-available. Collective coverage can miss a combination of observations
-that only one test exercises. A partial match never establishes redundancy.
+After a complete baseline run, gotia can rule out single-test coverage
+even when it cannot resolve every assertion. It intersects the lists of
+cases sharing each observation. If only one case remains, its
+`distinguishing_evidence` lists the observations that ruled out every peer.
+Complete cases marked `overlapping` can also carry this evidence.
+
+For this one-way check, gotia prefers reached functions and test statements
+over branch outcomes and table values that may vary between runs.
+`test_operations` identifies reached statements by typed calls, fields,
+operators and digests of constants. A statement probe records reaching the
+statement, not the result of evaluating every subexpression. Test locations,
+subtest labels and log messages are not evidence of distinct intent.
+When a table value is missing or exceeds the read budget, its column can
+match any value on that case and gotia ignores row combinations across the
+package. Other observations can still distinguish cases. Limited discovery
+or an unsuccessful baseline disables this check. It never establishes
+redundancy or supplies a suggested cover.
+
+For a counted range loop containing a single inline `t.Run`, gotia can
+identify repeated setup when the callback does not use the index. Each
+iteration must reach the same write to a package variable and have matching
+observations and incomplete assertion flows. The `repetition` record gives
+the write site, variable, iteration count and peers. Keep these iterations
+together. Isolated execution cannot establish whether state carries over.
 
 With `--mutate`, gotia reruns each passing case with complete flows against
 each non-loop condition the case evaluated, one mutation at a time. It
 flips the outcome and changes strictness in a separate run when an ordering
 comparison saw equal operands.
-Only an attributed failure of that case counts as a kill. This can take
+Gotia verifies that the mutated condition ran. Only an attributed failure
+of the selected leaf counts as a kill. If the parent fails before the
+subtest starts or the Go test runner reports a bounds or nil pointer panic,
+gotia requires the same outcome on a second run. It records these in
+`blocked_mutants`, excludes that case from consolidation and continues with
+the remaining conditions. Blocked mutations count towards `mutations_run`
+once each, without counting as kills or survivors. Timeouts, inconsistent
+replays and other abnormal exits remain inconclusive. This can take
 many more invocations than an ordinary test run. Use `--max-tests N` to
 limit the cases per package (default all). Discovery can still execute the
 whole parent. `--timeout` bounds individual runs (default two minutes).
@@ -877,7 +902,8 @@ whole parent. `--timeout` bounds individual runs (default two minutes).
 | `subsumed` | Another single case contains all its evidence and more. |
 | `overlapping` | Other cases collectively cover it but no single case does. |
 | `unique` | At least one observation belongs only to this case. |
-| `distinct` | Assertion flow is incomplete, but no single peer contains all the observed runtime evidence. |
+| `distinct` | With partial evidence, no single peer contains all the reported baseline observations. |
+| `stateful repetition` | Matching iterations at one counted subtest site repeatedly write shared state. Keep all iterations. |
 | `incidental` | Reached code without a recognised assertion or mutation kill. |
 | `inconclusive` | Unreliable execution, missing probes or unresolved evidence with a possible covering peer. |
 

@@ -156,6 +156,7 @@ func (in *instrumented) checks(a *flowIndex) {
 					if len(x.Args) == 2 {
 						if fn, ok := x.Args[1].(*ast.FuncLit); ok {
 							names[x.Args[0]] = true
+							in.repetition(a, x, fn, stack)
 							for _, ancestor := range stack {
 								if loop, ok := ancestor.(*ast.RangeStmt); ok {
 									subtests[loop] = append(subtests[loop], fn.Body)
@@ -173,6 +174,24 @@ func (in *instrumented) checks(a *flowIndex) {
 					tableReads(fields, arg)
 				}
 			}
+		case *ast.RangeStmt:
+			// The collection used to drive an inner loop is an input of the
+			// enclosing row. Preserve its contents even when the loop is empty.
+			if _, ok := x.X.(*ast.SelectorExpr); ok {
+				tableReads(fields, x.X)
+			}
+		case *ast.AssignStmt:
+			// Follow declarations at their uses. An alias used solely as
+			// a subtest name must not become a table input.
+			if x.Tok == token.DEFINE {
+				return true
+			}
+			for _, rhs := range x.Rhs {
+				switch rhs.(type) {
+				case *ast.Ident, *ast.SelectorExpr:
+					tableReads(fields, rhs)
+				}
+			}
 		case *ast.SwitchStmt:
 			if x.Tag != nil {
 				tableReads(fields, x.Tag)
@@ -182,11 +201,13 @@ func (in *instrumented) checks(a *flowIndex) {
 			tableReads(fields, x.Cond)
 			if failureBlock(x.Body) {
 				p := marker(x.Cond, stack)
+				p.expr = operation(a.info[in.file], x.Cond)
 				in.insert(p.id, x.Cond.Pos(), fmt.Sprintf("gotiaCheck(%d, ", p.id), false)
 				in.insert(p.id, x.Cond.End(), ")", true)
 			}
 		case *ast.BlockStmt:
 			for _, stmt := range x.List {
+				in.observeStatement(a, stmt)
 				e, ok := stmt.(*ast.ExprStmt)
 				if !ok {
 					continue
@@ -403,11 +424,7 @@ func gotiaField[T any](id int, row string, value T) T {
     gotiaHit(id)
     reads:=gotiaReadCount.Add(1)
     if reads>8192 {
-        if reads==8193 {
-            gotiaMu.Lock()
-            if gotiaOut!=nil{gotiaOut.WriteString("overflow\n")}
-            gotiaMu.Unlock()
-        }
+        gotiaRecord(id*8+1)
         return value
     }
     remaining:=4096

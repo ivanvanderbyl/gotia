@@ -72,7 +72,8 @@ func TestTable(t *testing.T){
     for _,tc:=range []struct{name string; n,want int}{
         {"a [0]",1,2},{"b+",1,2},{"c",4,2},{"nested/d",12,5},
     }{
-        t.Run(tc.name,func(t *testing.T){t.Parallel();if got:=Fee(tc.n);got!=tc.want{t.Error(got)}})
+        label:=tc.name
+        t.Run(label,func(t *testing.T){t.Parallel();if got:=Fee(tc.n);got!=tc.want{t.Error(got)}})
     }
 }
 `,
@@ -208,7 +209,8 @@ func TestOpaque(t *testing.T){
 	for _, c := range p.Cases {
 		switch c.Name {
 		case "TestOpaque":
-			if c.Class != "inconclusive" || len(c.Functions) == 0 || len(p.Cover) != 0 {
+			// The callback is opaque, but only this case called Run.
+			if c.Class != "distinct" || c.Status != unsupportedTable || len(c.Distinguishes) == 0 || c.CoveredBy != "" || len(c.Functions) == 0 || len(p.Cover) != 0 {
 				t.Errorf("opaque field: %+v", c)
 			}
 		case "TestRows/same":

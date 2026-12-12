@@ -400,7 +400,7 @@ func gotiaMutation() (int, byte) {
 }
 
 func gotiaRecord(k int) {
-	if gotiaSeen[k].Load() {
+	if gotiaMutID >= 0 && k/8 != gotiaMutID || gotiaSeen[k].Load() {
 		return
 	}
 	gotiaMu.Lock()
@@ -410,6 +410,9 @@ func gotiaRecord(k int) {
 	}
 	if gotiaOut == nil {
 		path := gotiaOS.Getenv("GOTIA_PROBE_OUT")
+		if gotiaMutID >= 0 {
+			path = gotiaOS.Getenv("GOTIA_MUTATION_OUT")
+		}
 		if path == "" {
 			return
 		}

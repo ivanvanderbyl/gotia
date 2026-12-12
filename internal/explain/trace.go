@@ -163,7 +163,14 @@ func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) [
 		loc := tr.locations[p.id]
 		key := fmt.Sprintf("%s #%d", loc, p.id)
 		switch p.kind {
+		case "repeat":
+			c.Repetition = &Repetition{Site: key, Global: p.label, Count: p.decision}
+		case "operation":
+			c.Operations = append(c.Operations, p.expr)
 		case "assert":
+			if p.expr != "" {
+				c.Operations = append(c.Operations, p.expr)
+			}
 			if len(contexts[p.id]) == 0 {
 				c.FlowLimits = append(c.FlowLimits, "missing assertion context")
 			}
@@ -202,7 +209,7 @@ func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) [
 			}
 		}
 	}
-	for _, list := range []*[]string{&c.Flows, &c.FlowLimits, &c.Checks, &c.FlowIDs, &c.PartialIDs} {
+	for _, list := range []*[]string{&c.Operations, &c.Flows, &c.FlowLimits, &c.Checks, &c.FlowIDs, &c.PartialIDs} {
 		slices.Sort(*list)
 		*list = slices.Compact(*list)
 	}

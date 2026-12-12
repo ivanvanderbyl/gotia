@@ -52,6 +52,8 @@ type Case struct {
 	Outcomes      []string      `json:"outcomes"`
 	Fields        []string      `json:"table_values,omitzero"`
 	Rows          []string      `json:"table_rows,omitzero"`
+	Repetition    *Repetition   `json:"repetition,omitzero"`
+	Operations    []string      `json:"test_operations,omitzero"`
 	Distinguishes []string      `json:"distinguishing_evidence,omitzero"`
 	Checks        []string      `json:"assertion_sites,omitzero"`
 	Flows         []string      `json:"assertion_flows,omitzero"`
@@ -59,6 +61,7 @@ type Case struct {
 	PartialIDs    []string      `json:"partial_flow_ids,omitzero"`
 	FlowLimits    []string      `json:"flow_limits,omitzero"`
 	Assertions    []string      `json:"assertions"`
+	Blocked       []string      `json:"blocked_mutants,omitzero"`
 	Survived      []string      `json:"survived_mutants,omitzero"`
 	Kills         []string      `json:"killed_mutants"`
 	Mutations     int           `json:"mutations_run"`
@@ -87,7 +90,21 @@ func (c *Case) evidence() []string {
 	return all
 }
 
+type Repetition struct {
+	Site   string   `json:"site"`
+	Global string   `json:"global"`
+	Count  int      `json:"count"`
+	Peers  []string `json:"peers,omitzero"`
+}
+
 const incompleteFlow = "incomplete data flow"
+const unsupportedTable = "unsupported table value"
+
+const blockedMutation = "blocked mutation"
+
+func (c *Case) partial() bool {
+	return c.Status == incompleteFlow || c.Status == unsupportedTable || c.Status == blockedMutation
+}
 
 // When assertion analysis is incomplete, one direction of the comparison
 // is still decidable. A covering case must have every baseline observation.
@@ -99,32 +116,79 @@ func (p *Comparison) distinguish() {
 		return
 	}
 	needed := false
-	for _, c := range p.Cases {
-		if c.Status == incompleteFlow || c.Class == "overlapping" {
+	// A missing column on one peer must never be negative evidence
+	// against it. Other peers can still be separated on that column.
+	missing := map[string][]int{}
+	for i, c := range p.Cases {
+		if c.partial() || c.Class == "overlapping" {
 			needed = true
 		} else if c.Status != "pass" {
 			return
+		}
+		if c.Status == unsupportedTable {
+			found := false
+			for _, field := range c.Fields {
+				if name, ok := strings.CutSuffix(field, "=unknown"); ok {
+					missing[name] = append(missing[name], i)
+					found = true
+				}
+			}
+			if !found {
+				return
+			}
 		}
 	}
 	if !needed {
 		return
 	}
+	p.repetitions()
+	observed := make([][]string, len(p.Cases))
 	owners := map[string][]int{}
 	for i, c := range p.Cases {
 		for _, k := range c.observations() {
+			if strings.HasPrefix(k, "field ") && strings.HasSuffix(k, "=unknown") || strings.HasPrefix(k, "row ") && len(missing) > 0 {
+				continue
+			}
+			observed[i] = append(observed[i], k)
+		}
+		for _, op := range c.Operations {
+			observed[i] = append(observed[i], "operation "+op)
+		}
+		for _, k := range observed[i] {
 			owners[k] = append(owners[k], i)
+		}
+	}
+	for key, indices := range owners {
+		if field, ok := strings.CutPrefix(key, "field "); ok {
+			name, _, _ := strings.Cut(field, "=")
+			if unknown := missing[name]; len(unknown) > 0 {
+				indices = append(indices, unknown...)
+				slices.Sort(indices)
+				owners[key] = slices.Compact(indices)
+			}
 		}
 	}
 	for i := range p.Cases {
 		c := &p.Cases[i]
-		if (c.Status != incompleteFlow && c.Class != "overlapping") || len(c.Functions) == 0 || len(c.Checks) == 0 {
+		if c.Class == "stateful repetition" || (!c.partial() && c.Class != "overlapping") || len(observed[i]) == 0 || len(c.Checks) == 0 {
 			continue
 		}
-		obs := c.observations()
-		slices.SortStableFunc(obs, func(a, b string) int { return len(owners[a]) - len(owners[b]) })
+		obs := observed[i]
+		// Prefer reached operations to values such as generated IDs and
+		// outcomes that can depend on map iteration order.
+		rank := func(k string) int {
+			if strings.HasPrefix(k, "call ") || strings.HasPrefix(k, "operation ") {
+				return len(owners[k])
+			}
+			return len(p.Cases) + len(owners[k])
+		}
+		slices.SortStableFunc(obs, func(a, b string) int { return rank(a) - rank(b) })
 		var proof []string
 		candidates := slices.Clone(owners[obs[0]])
 		for j, key := range obs {
+			if len(owners[key]) == len(p.Cases) {
+				continue
+			}
 			if j > 0 {
 				prev := len(candidates)
 				candidates = slices.DeleteFunc(candidates, func(other int) bool {
@@ -137,8 +201,11 @@ func (p *Comparison) distinguish() {
 			}
 			proof = append(proof, key)
 			if len(candidates) == 1 {
-				if c.Status == incompleteFlow {
+				if c.partial() {
 					c.Class = "distinct"
+				}
+				if len(owners[key]) == 1 {
+					proof = []string{key}
 				}
 				c.Distinguishes = proof
 				break
@@ -316,6 +383,12 @@ func (r *Redundancy) Write(w io.Writer) {
 				fmt.Fprintf(w, ", %s", c.Duration)
 			}
 			fmt.Fprintln(w)
+			for _, m := range c.Blocked {
+				fmt.Fprintf(w, "    Blocked: %s\n", m)
+			}
+			if r := c.Repetition; r != nil && len(r.Peers) > 0 {
+				fmt.Fprintf(w, "    Keep repeated setup at %s: writes %s across %d iterations\n", r.Site, r.Global, r.Count)
+			}
 			if len(c.Distinguishes) > 0 {
 				fmt.Fprintf(w, "    No other case has all of: %s\n", strings.Join(c.Distinguishes, ", "))
 			}
@@ -336,6 +409,30 @@ func (r *Redundancy) Write(w io.Writer) {
 					fmt.Fprintln(w, "   ", c.Name)
 				}
 			}
+		}
+	}
+}
+
+func (p *Comparison) repetitions() {
+	for i := range p.Cases {
+		c := &p.Cases[i]
+		r := c.Repetition
+		if r == nil || c.Status != incompleteFlow || len(c.Checks) == 0 {
+			continue
+		}
+		root, _, _ := strings.Cut(c.Name, "/")
+		var peers []string
+		for j, d := range p.Cases {
+			if j == i || d.Repetition == nil || d.Status != incompleteFlow || !strings.HasPrefix(d.Name, root+"/") || d.Repetition.Site != r.Site || d.Repetition.Global != r.Global || d.Repetition.Count != r.Count {
+				continue
+			}
+			if slices.Equal(c.FlowLimits, d.FlowLimits) && slices.Equal(c.Checks, d.Checks) && slices.Equal(c.Operations, d.Operations) && slices.Equal(c.evidence(), d.evidence()) {
+				peers = append(peers, d.Name)
+			}
+		}
+		if len(peers) == r.Count-1 {
+			r.Peers = peers
+			c.Class = "stateful repetition"
 		}
 	}
 }

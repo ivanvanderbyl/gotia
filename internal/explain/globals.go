@@ -18,6 +18,7 @@ import (
 func (a *flowIndex) indexGlobals(modules []*packages.Package) {
 	sentinels := map[*types.Var]bool{}
 	patterns := map[*types.Var]bool{}
+	builders := map[*types.Var][]*types.Var{}
 	for _, p := range modules {
 		info := p.TypesInfo
 		for _, init := range info.InitOrder {
@@ -33,7 +34,11 @@ func (a *flowIndex) indexGlobals(modules []*packages.Package) {
 			case constantCall(info, value, "regexp.MustCompile") && obj.Type().String() == "*regexp.Regexp":
 				patterns[obj] = true
 			case !literalData(info, value, obj.Type()) && !patternList(info, value):
-				continue
+				deps, ok := a.tableBuilder(info, obj, value)
+				if !ok {
+					continue
+				}
+				builders[obj] = deps
 			}
 			a.literals[obj] = syntaxKey(value)
 		}
@@ -60,10 +65,10 @@ func (a *flowIndex) indexGlobals(modules []*packages.Package) {
 				var safe bool
 				switch {
 				case patterns[obj]:
-					safe = patternRead(info, id, stack) || patternAlias(info, id, stack)
-				case patternSlice(obj.Type()):
+					safe = readOnlyMethod(info, id, stack) || patternAlias(info, id, stack)
+				case patternSlice(obj.Type()) || obj.Type().String() == "[]*net.IPNet":
 					if loop, ok := stack[len(stack)-1].(*ast.RangeStmt); ok && loop.X == id && loop.Tok == token.DEFINE {
-						safe = patternUses(info, loop.Value, loop.Body)
+						safe = readOnlyElements(info, loop.Value, loop.Body)
 					}
 				default:
 					safe = a.readUse(info, obj, id, stack, sentinels[obj])
@@ -73,6 +78,14 @@ func (a *flowIndex) indexGlobals(modules []*packages.Package) {
 				}
 				return true
 			})
+		}
+	}
+	for obj, deps := range builders {
+		for _, dep := range deps {
+			if a.literals[dep] == "" {
+				delete(a.literals, obj)
+				break
+			}
 		}
 	}
 }
@@ -106,7 +119,7 @@ func patternList(info *types.Info, e ast.Expr) bool {
 
 // Only direct observations are allowed. Longest, UnmarshalText, copies
 // of the pointer or a callback which could retain it revoke the proof.
-func patternRead(info *types.Info, id *ast.Ident, stack []ast.Node) bool {
+func readOnlyMethod(info *types.Info, id *ast.Ident, stack []ast.Node) bool {
 	if len(stack) < 2 {
 		return false
 	}
@@ -114,6 +127,9 @@ func patternRead(info *types.Info, id *ast.Ident, stack []ast.Node) bool {
 	call, direct := stack[len(stack)-2].(*ast.CallExpr)
 	if !ok || !direct || call.Fun != sel || sel.X != id || info.Selections[sel] == nil {
 		return false
+	}
+	if info.TypeOf(id).String() == "*net.IPNet" {
+		return sel.Sel.Name == "Contains"
 	}
 	switch sel.Sel.Name {
 	case "Match", "MatchString", "FindString", "FindStringIndex", "FindStringSubmatch", "FindStringSubmatchIndex", "FindAllString", "FindAllStringIndex", "FindAllStringSubmatch", "FindAllStringSubmatchIndex", "Split", "ReplaceAllString", "ReplaceAllStringFunc", "ReplaceAllLiteralString", "String":
@@ -136,24 +152,24 @@ func patternAlias(info *types.Info, id *ast.Ident, stack []ast.Node) bool {
 				return false
 			}
 			obj := info.ObjectOf(target)
-			return obj != nil && obj.Pos() > f.Body.Pos() && obj.Pos() < f.Body.End() && patternUses(info, target, f.Body)
+			return obj != nil && obj.Pos() > f.Body.Pos() && obj.Pos() < f.Body.End() && readOnlyElements(info, target, f.Body)
 		}
 	}
 	return false
 }
 
-func patternUses(info *types.Info, expr ast.Expr, body *ast.BlockStmt) bool {
+func readOnlyElements(info *types.Info, expr ast.Expr, body *ast.BlockStmt) bool {
 	id, ok := expr.(*ast.Ident)
 	if !ok {
 		return false
 	}
 	obj := info.ObjectOf(id)
-	if obj == nil || obj.Pkg() == nil || obj.Parent() == obj.Pkg().Scope() || obj.Type().String() != "*regexp.Regexp" {
+	if obj == nil || obj.Pkg() == nil || obj.Parent() == obj.Pkg().Scope() || (obj.Type().String() != "*regexp.Regexp" && obj.Type().String() != "*net.IPNet") {
 		return false
 	}
 	valid := true
 	ast.PreorderStack(body, nil, func(n ast.Node, stack []ast.Node) bool {
-		if use, ok := n.(*ast.Ident); ok && info.Uses[use] == obj && !patternRead(info, use, stack) {
+		if use, ok := n.(*ast.Ident); ok && info.Uses[use] == obj && !readOnlyMethod(info, use, stack) {
 			if assign, ok := stack[len(stack)-1].(*ast.AssignStmt); ok && slices.Contains(assign.Lhs, ast.Expr(use)) {
 				return true
 			}
@@ -257,7 +273,7 @@ func (a *flowIndex) readUse(info *types.Info, obj *types.Var, id *ast.Ident, sta
 			case *ast.SelectorExpr:
 				if f, ok := info.Uses[fun.Sel].(*types.Func); ok {
 					switch f.FullName() {
-					case "bytes.HasPrefix", "bytes.HasSuffix", "slices.Contains", "slices.ContainsFunc", "slices.Equal", "slices.Clone", "maps.Clone", "maps.Equal":
+					case "strings.Join", "bytes.HasPrefix", "bytes.HasSuffix", "slices.Contains", "slices.ContainsFunc", "slices.Equal", "slices.Clone", "maps.Clone", "maps.Equal":
 						return true
 					}
 				}
@@ -311,4 +327,74 @@ func lookupOnly(info *types.Info, id *ast.Ident, stack []ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// A private lookup table may be assembled once at initialisation. Only
+// accept self-contained builders over constants and private literal slices.
+// No callbacks, external stores or escaping references are allowed. Check
+// the consumers of the result and of each input separately.
+func (a *flowIndex) tableBuilder(info *types.Info, obj *types.Var, e ast.Expr) ([]*types.Var, bool) {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return nil, false
+	}
+	switch obj.Type().String() {
+	case "map[string]struct{}", "[]*net.IPNet":
+	default:
+		return nil, false
+	}
+	var body *ast.BlockStmt
+	switch f := call.Fun.(type) {
+	case *ast.FuncLit:
+		body = f.Body
+	case *ast.Ident:
+		fn := typeutil.StaticCallee(info, call)
+		if fn == nil || fn.Pkg() != obj.Pkg() {
+			return nil, false
+		}
+		fun := a.prog.FuncValue(fn)
+		if fun == nil {
+			return nil, false
+		}
+		d, ok := fun.Syntax().(*ast.FuncDecl)
+		if !ok || d.Recv != nil {
+			return nil, false
+		}
+		body = d.Body
+	}
+	if body == nil {
+		return nil, false
+	}
+	var deps []*types.Var
+	for n := range ast.Preorder(body) {
+		switch x := n.(type) {
+		case *ast.FuncLit, *ast.GoStmt, *ast.DeferStmt, *ast.SendStmt, *ast.StarExpr, *ast.UnaryExpr:
+			// The only pointer syntax allowed here is the element type of a
+			// slice. It cannot be used to access storage through a pointer.
+			if star, ok := x.(*ast.StarExpr); ok && info.Types[star].IsType() {
+				continue
+			}
+			return nil, false
+		case *ast.Ident:
+			v, ok := info.Uses[x].(*types.Var)
+			if !ok || v.Pos() > body.Pos() && v.Pos() < body.End() {
+				continue
+			}
+			if v.Pkg() != obj.Pkg() || v.Exported() || v.Type().String() != "[]string" || a.literals[v] == "" {
+				return nil, false
+			}
+			deps = append(deps, v)
+		case *ast.CallExpr:
+			if id, ok := x.Fun.(*ast.Ident); ok {
+				if b, ok := info.Uses[id].(*types.Builtin); ok && (b.Name() == "len" || b.Name() == "append" || b.Name() == "make") {
+					continue
+				}
+			}
+			f := typeutil.StaticCallee(info, x)
+			if f == nil || f.FullName() != "net.ParseCIDR" {
+				return nil, false
+			}
+		}
+	}
+	return deps, true
 }

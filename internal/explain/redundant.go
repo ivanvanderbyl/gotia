@@ -83,6 +83,7 @@ type execution struct {
 	fields      []string
 	rows        []string
 	unsupported bool
+	blocked     string
 }
 
 func pattern(name string) string {
@@ -97,20 +98,24 @@ func pattern(name string) string {
 // that happen to contain PASS or FAIL. Require the exact leaf to finish.
 var resultLine = regexp.MustCompile("(?m)^\x16[ \t]*--- (PASS|FAIL|SKIP): (\\S+) \\(")
 
+// Only classify known runtime panics reported by the Go test runner.
+// User panics, crashes and unaffiliated failures remain inconclusive.
+var runtimePanic = regexp.MustCompile(`(?m)^panic: runtime error: (index out of range|slice bounds out of range|invalid memory address or nil pointer dereference).+\[recovered, repanicked\]$`)
+
 func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, tr.exe, "-test.v=test2json", "-test.count=1", "-test.run="+pattern(name))
 	cmd.Dir = tr.dir
 	cmd.WaitDelay = time.Second
-	file := ""
-	if mutant == "" {
-		file = tr.out
-		if err := os.WriteFile(file, nil, 0600); err != nil {
-			return execution{}, err
-		}
+	file := tr.out
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		return execution{}, err
 	}
-	cmd.Env = append(os.Environ(), "GOTIA_PROBE_OUT="+file, "GOTIA_MUTATE="+mutant)
+	if mutant != "" {
+		file = ""
+	}
+	cmd.Env = append(os.Environ(), "GOTIA_PROBE_OUT="+file, "GOTIA_MUTATION_OUT="+tr.out, "GOTIA_MUTATE="+mutant)
 	start := time.Now()
 	out, err := cmd.CombinedOutput()
 	r := execution{elapsed: time.Since(start), status: "no result"}
@@ -121,14 +126,14 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 	if err != nil && cmd.ProcessState == nil {
 		return r, err
 	}
-	names := map[string]bool{}
+	names := map[string]string{}
 	parents := map[string]bool{}
 	for _, m := range resultLine.FindAllSubmatch(out, -1) {
 		n := string(m[2])
 		if n == name {
 			r.status = strings.ToLower(string(m[1]))
 		}
-		names[n] = true
+		names[n] = string(m[1])
 		for i, r := range n {
 			if r == '/' {
 				parents[n[:i]] = true
@@ -138,6 +143,32 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 	for _, n := range slices.Sorted(maps.Keys(names)) {
 		if !parents[n] {
 			r.leaves = append(r.leaves, n)
+		}
+	}
+	if mutant != "" {
+		// Mutation runs record only hits on the selected condition. A
+		// skipped branch cannot provide evidence of survival or a kill.
+		hits, err := os.ReadFile(tr.out)
+		if err != nil {
+			return r, err
+		}
+		id, _ := strconv.Atoi(mutant[1:])
+		keys := strings.Fields(string(hits))
+		if !slices.Contains(keys, strconv.Itoa(id*outcomeSlots)) && !slices.Contains(keys, strconv.Itoa(id*outcomeSlots+1)) {
+			r.status = "mutation not reached"
+			return r, nil
+		}
+		if len(r.leaves) == 1 && names[r.leaves[0]] == "FAIL" {
+			switch cmd.ProcessState.ExitCode() {
+			case 1:
+				if strings.HasPrefix(name, r.leaves[0]+"/") && !bytes.Contains(out, []byte("\x16=== RUN   "+name+"\n")) && !bytes.Contains(out, []byte("panic:")) {
+					r.blocked = "parent failed before subtest"
+				}
+			case 2:
+				if m := runtimePanic.FindSubmatch(out); r.leaves[0] == name && m != nil && bytes.Contains(out, []byte("\ntesting.tRunner.func")) {
+					r.blocked = string(m[1])
+				}
+			}
 		}
 	}
 	switch {
@@ -179,10 +210,6 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 				r.contexts[id] = append(r.contexts[id], strings.Join(frames[1:], "\x00"))
 				continue
 			}
-			if s == "overflow" {
-				r.unsupported = true
-				continue
-			}
 			if row, ok := strings.CutPrefix(s, "r"); ok {
 				scope, _, _ := strings.Cut(row, ".")
 				selected[row], scopes[scope] = true, true
@@ -206,6 +233,10 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 			// iteration emitted its actual digest.
 			if tr.probes[k/outcomeSlots].kind != "field" {
 				r.hits[k] = true
+			} else if k%outcomeSlots == 1 {
+				// The output cap only invalidates columns with dropped reads.
+				r.unsupported = true
+				r.fields = append(r.fields, tr.probes[k/outcomeSlots].expr+"=unknown")
 			}
 		}
 		// Row IDs are process-local. Persist only sorted sets of bindings,
@@ -307,15 +338,29 @@ func comparePackage(pkg *meta.Package, opts RedundantOptions) (*Comparison, erro
 			c.Rows = r.rows
 			mutations := tr.decode(&c, r.hits, r.contexts)
 			if r.unsupported {
-				c.Status = "unsupported table value"
+				c.Status = unsupportedTable
 			}
 			if opts.Mutate && c.Status == "pass" {
 				for _, m := range mutations {
-					result, err := tr.run(name, m.env, min(opts.Timeout, 3*r.elapsed+10*time.Second))
+					timeout := min(opts.Timeout, 3*r.elapsed+10*time.Second)
+					result, err := tr.run(name, m.env, timeout)
 					if err != nil {
 						return nil, err
 					}
 					c.Mutations++
+					if result.blocked != "" {
+						// Require a second isolated reproduction. Never credit the
+						// leaf with a parent failure or a runtime panic.
+						again, err := tr.run(name, m.env, timeout)
+						if err != nil {
+							return nil, err
+						}
+						if again.blocked == result.blocked && slices.Equal(again.leaves, result.leaves) {
+							c.Status = blockedMutation
+							c.Blocked = append(c.Blocked, m.description+" ("+result.blocked+")")
+							continue
+						}
+					}
 					if !slices.Equal(result.leaves, []string{name}) || (result.status != "pass" && result.status != "fail") {
 						c.Status = "inconclusive mutation"
 						p.Limits = append(p.Limits, fmt.Sprintf("%s: %s (%s)", name, m.description, result.status))

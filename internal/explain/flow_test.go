@@ -148,11 +148,9 @@ func TestLongB(t *testing.T){if shop.Length("123456789012345678901234567890BBBBB
 			}
 			continue
 		}
-		want := "inconclusive"
-		if c.Name == "TestDispatch" {
-			want = "distinct"
-		}
-		if c.Class != want || c.Status != incompleteFlow || len(c.FlowLimits) == 0 || c.CoveredBy != "" {
+		// The helper bindings and global remain unresolved. The reached
+		// calls and comparisons, however, differ from every peer.
+		if c.Class != "distinct" || len(c.Distinguishes) == 0 || c.Status != incompleteFlow || len(c.FlowLimits) == 0 || c.CoveredBy != "" {
 			t.Errorf("expected incomplete flow %+v", c)
 		}
 	}
