@@ -1,0 +1,273 @@
+//go:build go1.27
+
+package explain
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"go/token"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ivanvanderbyl/gotia/internal/meta"
+	"github.com/ivanvanderbyl/gotia/internal/plan"
+)
+
+type RedundantOptions struct {
+	Dir                  string
+	Patterns, BuildFlags []string
+	Plan                 *plan.Plan
+	Timeout              time.Duration
+	MaxTests             int
+	Mutate, Timings      bool
+	Log                  io.Writer
+}
+
+// Redundant compares the cases of each test binary independently. When
+// scoped to a change, retain all peers in affected packages for comparison.
+func Redundant(opts RedundantOptions) (*Redundancy, error) {
+	if opts.Timeout < 0 || opts.MaxTests < 0 {
+		return nil, fmt.Errorf("negative timeout or test limit")
+	}
+	if opts.Timeout == 0 {
+		opts.Timeout = 2 * time.Minute
+	}
+	if opts.Log == nil {
+		opts.Log = io.Discard
+	}
+	g, err := meta.Load(meta.Options{Dir: opts.Dir, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags})
+	if err != nil {
+		return nil, err
+	}
+	rep := &Redundancy{Mutate: opts.Mutate}
+	if opts.Plan != nil {
+		rep.Base, rep.Head = opts.Plan.Base, opts.Plan.Head
+	}
+	bins := g.TestBinaries()
+	for _, pkg := range slices.Sorted(maps.Keys(bins)) {
+		if bins[pkg].DepOnly {
+			continue
+		}
+		if opts.Plan != nil && opts.Plan.Full == nil && !slices.ContainsFunc(opts.Plan.Packages, func(p plan.PackagePlan) bool { return p.Package == pkg }) {
+			continue
+		}
+		p := g.Packages[pkg]
+		if p == nil || !p.Indexed() {
+			return nil, fmt.Errorf("cannot instrument %s outside the workspace", pkg)
+		}
+		fmt.Fprintf(opts.Log, "gotia redundant: %s\n", pkg)
+		comp, err := comparePackage(p, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", pkg, err)
+		}
+		rep.Packages = append(rep.Packages, *comp)
+	}
+	return rep, nil
+}
+
+type execution struct {
+	status      string
+	elapsed     time.Duration
+	leaves      []string
+	hits        map[int]bool
+	fields      []string
+	unsupported bool
+}
+
+func pattern(name string) string {
+	chunks := strings.Split(name, "/")
+	for i, chunk := range chunks {
+		chunks[i] = "^" + regexp.QuoteMeta(chunk) + "$"
+	}
+	return strings.Join(chunks, "/")
+}
+
+// Read the testing package's framed progress records, not log messages
+// that happen to contain PASS or FAIL. Require the exact leaf to finish.
+var resultLine = regexp.MustCompile("(?m)^\x16[ \t]*--- (PASS|FAIL|SKIP): (\\S+) \\(")
+
+func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, tr.exe, "-test.v=test2json", "-test.count=1", "-test.run="+pattern(name))
+	cmd.Dir = tr.dir
+	cmd.WaitDelay = time.Second
+	file := ""
+	if mutant == "" {
+		file = tr.out
+		if err := os.WriteFile(file, nil, 0600); err != nil {
+			return execution{}, err
+		}
+	}
+	cmd.Env = append(os.Environ(), "GOTIA_PROBE_OUT="+file, "GOTIA_MUTATE="+mutant)
+	start := time.Now()
+	out, err := cmd.CombinedOutput()
+	r := execution{elapsed: time.Since(start), status: "no result"}
+	if ctx.Err() != nil {
+		r.status = "timeout"
+		return r, nil
+	}
+	if err != nil && cmd.ProcessState == nil {
+		return r, err
+	}
+	names := map[string]bool{}
+	parents := map[string]bool{}
+	for _, m := range resultLine.FindAllSubmatch(out, -1) {
+		n := string(m[2])
+		if n == name {
+			r.status = strings.ToLower(string(m[1]))
+		}
+		names[n] = true
+		for i, r := range n {
+			if r == '/' {
+				parents[n[:i]] = true
+			}
+		}
+	}
+	for _, n := range slices.Sorted(maps.Keys(names)) {
+		if !parents[n] {
+			r.leaves = append(r.leaves, n)
+		}
+	}
+	switch {
+	case err != nil && (cmd.ProcessState.ExitCode() != 1 || r.status != "fail" || bytes.Contains(out, []byte("panic:"))):
+		r.status = "abnormal exit"
+	case err == nil && r.status == "fail":
+		r.status = "inconsistent exit"
+	case len(r.leaves) == 1 && r.leaves[0] != name && !strings.HasPrefix(r.leaves[0], name+"/"):
+		r.status = "unexpected test"
+	}
+	if mutant == "" && r.status == "pass" {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return r, err
+		}
+		r.hits = map[int]bool{}
+		for _, s := range strings.Fields(string(data)) {
+			if strings.HasPrefix(s, "v") {
+				id, hash, ok := strings.Cut(s[1:], "=")
+				k, err := strconv.Atoi(id)
+				if !ok || err != nil || k < 0 || k >= len(tr.probes) || tr.probes[k].kind != "field" {
+					return r, fmt.Errorf("invalid field probe %q", s)
+				}
+				if hash == "unknown" {
+					r.unsupported = true
+				}
+				r.fields = append(r.fields, tr.probes[k].expr+"="+hash)
+				continue
+			}
+			k, err := strconv.Atoi(s)
+			if err != nil || k < 0 || k >= len(tr.probes)*outcomeSlots {
+				return r, fmt.Errorf("invalid probe output %q", s)
+			}
+			r.hits[k] = true
+		}
+	}
+	return r, nil
+}
+
+func comparePackage(pkg *meta.Package, opts RedundantOptions) (*Comparison, error) {
+	tmp, err := os.MkdirTemp("", "gotia-redundant-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+	tr, err := buildTrace(tmp, pkg, opts.BuildFlags)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), opts.Timeout)
+	defer cancel()
+	list := exec.CommandContext(ctx, tr.exe, "-test.list=^Test")
+	list.Dir = tr.dir
+	list.Env = append(os.Environ(), "GOTIA_PROBE_OUT=", "GOTIA_MUTATE=")
+	out, err := list.Output()
+	if err != nil {
+		return nil, fmt.Errorf("listing tests: %w", err)
+	}
+	p := &Comparison{Package: pkg.Path()}
+	if pkg.HasNonGoCode() {
+		p.Limits = append(p.Limits, "non-Go code is outside the probes")
+	}
+	var queue []string
+	for _, name := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if token.IsIdentifier(name) && strings.HasPrefix(name, "Test") {
+			queue = append(queue, name)
+		}
+	}
+	slices.Sort(queue)
+	queue = slices.Compact(queue)
+	for len(queue) > 0 {
+		if opts.MaxTests > 0 && len(p.Cases) >= opts.MaxTests {
+			p.Limits = append(p.Limits, "test limit reached")
+			break
+		}
+		name := queue[0]
+		queue = queue[1:]
+		r, err := tr.run(name, "", opts.Timeout)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.Contains(name, "/") && len(r.leaves) > 0 && !slices.Equal(r.leaves, []string{name}) {
+			if r.status != "pass" {
+				p.Limits = append(p.Limits, name+" discovery: "+r.status)
+			}
+			queue = slices.Concat(r.leaves, queue)
+			continue
+		}
+		c := Case{Name: name, Status: r.status}
+		if opts.Plan != nil {
+			root, _, _ := strings.Cut(name, "/")
+			for _, d := range opts.Plan.Changed {
+				if d.InTest && (d.Package == p.Package || d.Package == p.Package+"_test") && d.Kind == "func" && d.Name == root && d.Change != "removed" {
+					c.Change = d.Change
+					break
+				}
+			}
+		}
+		if opts.Timings {
+			c.Duration = r.elapsed
+		}
+		if r.status == "pass" && !slices.Equal(r.leaves, []string{name}) {
+			c.Status = "unstable subtests"
+		}
+		if c.Status == "pass" {
+			slices.Sort(r.fields)
+			c.Fields = slices.Compact(r.fields)
+			mutations := tr.decode(&c, r.hits)
+			if r.unsupported {
+				c.Status = "unsupported table value"
+			}
+			if opts.Mutate && !r.unsupported {
+				for _, m := range mutations {
+					result, err := tr.run(name, m.env, min(opts.Timeout, 3*r.elapsed+10*time.Second))
+					if err != nil {
+						return nil, err
+					}
+					c.Mutations++
+					if !slices.Equal(result.leaves, []string{name}) || (result.status != "pass" && result.status != "fail") {
+						c.Status = "inconclusive mutation"
+						p.Limits = append(p.Limits, fmt.Sprintf("%s: %s (%s)", name, m.description, result.status))
+						break
+					}
+					if result.status == "fail" {
+						c.Kills = append(c.Kills, m.description)
+					} else {
+						c.Survived = append(c.Survived, m.description)
+					}
+				}
+			}
+		}
+		p.Cases = append(p.Cases, c)
+	}
+	p.compare()
+	return p, nil
+}

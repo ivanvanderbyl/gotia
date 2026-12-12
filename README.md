@@ -81,6 +81,7 @@ pin `v0.1.0`.
 | `gotia audit` | Compare a plan with a run of every test, and list failures the plan leaves out. |
 | `gotia verify` | Check the analysis of a repository against what its tests execute. |
 | `gotia explain` | Report which branches and conditions of one function the tests exercise. |
+| `gotia redundant` | Compare the behaviour, assertions and mutation kills of individual test cases. |
 | `gotia config` | Add rules to `.gotia.json` and remove them. |
 
 Run `gotia <command> -h` for the flags of a command.
@@ -720,6 +721,78 @@ tests, starting with the package of the function. Change the limits with
 `--max-packages` and `--max-tests`. The report says how many tests it did not
 run.
 
+## Compare test cases with `gotia redundant`
+
+Run this on a small package first. It executes tests, including their setup
+and side effects. It never edits a test or skips one in a plan.
+
+```bash
+gotia redundant ./internal/fee
+gotia redundant --base origin/main ./...
+gotia redundant --mutate --json redundancy.json ./internal/fee
+```
+
+The comparison is within each test binary. With `--base`, gotia uses the
+ordinary cumulative plan to pick **packages**, then includes their unchanged
+tests as peers. For example, if a new test checks the same result as an
+existing test, the report can point at the existing one even when the plan
+would only run the new one. Where the plan identifies added or modified
+top-level tests, their rows carry that declaration's change. This compares
+the current cases with each other, without running the base revision.
+
+gotia builds once per package with an overlay that uses the branch and
+boundary probes from [explain](#find-untested-branches-with-gotia-explain).
+It runs each Test function in isolation. When it discovers subtests, it
+reruns each leaf by its full name, including nested table rows and suite
+methods. It records the functions, arms, condition outcomes and comparison
+boundaries each case exercises in the package under test.
+
+For checks such as `if got != want { t.Fatal(got) }`, gotia follows local
+initialisers back from the checked expression. Two local names for the same
+call can match. Checking different result fields or different return slots
+counts separately. It also recognises common assert, require and suite
+calls. The JSON includes assertion locations and fingerprints. For range-row fields
+feeding these checks, it compares hashes of observed values, including
+bounded arrays, slices, maps and structs. It sorts map entries and never
+calls custom formatting methods. Unsupported or oversized values make a
+case inconclusive.
+
+With `--mutate`, gotia reruns **each** passing case against each non-loop
+condition it evaluated, one mutation at a time. It flips the outcome, and
+also changes strictness for an ordering comparison that saw equal operands.
+Only an attributed failure of that case counts as a kill. This can take
+many more invocations than an ordinary test run. Use `--max-tests N` to
+limit the cases per package (default all). Discovery can still execute the
+whole parent. `--timeout` bounds individual runs (default two minutes).
+
+| Classification | Interpretation within the observations |
+|---|---|
+| `duplicate` | Same evidence as the named representative. |
+| `representative` | First of a set of equal cases, preferring unchanged tests. |
+| `subsumed` | Another single case contains all its evidence and more. |
+| `overlapping` | Other cases collectively cover it but no single case does. |
+| `unique` | At least one observation belongs only to this case. |
+| `incidental` | Reached code without a recognised assertion or mutation kill. |
+| `inconclusive` | No observed package function, unreliable execution or unsupported data. |
+
+`--json FILE` writes the evidence and a suggested cover. Use `--json -` for
+JSON on standard output. The cover is a greedy estimate of which cases
+preserve the union of observations. It keeps incidental and unobserved cases
+and is withheld for limited or unsuccessful runs. By default each case has
+equal cost. `--timings` includes elapsed nanoseconds and weights the cover by
+isolated run time, including process startup and setup. These costs vary
+between runs and are not CI savings.
+
+**Review candidates manually.** Equal observations do not prove equivalence.
+Setup and cleanup count towards each case. Probes do not follow calls inside
+other packages. Assertion matching does not model arbitrary helpers,
+reassignments, aliases or external state. Only a subset of Go checks and
+mutations is observed. Check for distinct business examples, historical
+regressions and side effects before consolidating any tests. A failed or
+skipped baseline, timeout or crash never supplies evidence for redundancy.
+The command is advisory. Reported results exit 0, argument or analysis
+errors exit 2. Continue to run the tests normally.
+
 ## Use gotia as a library
 
 ```go
@@ -732,7 +805,7 @@ for _, line := range plan.Lines(false) {
 }
 ```
 
-`gotia.Verify`, `gotia.Explain`, `gotia.Audit` and `gotia.OpenConfig` are the
+`gotia.Verify`, `gotia.Explain`, `gotia.Redundant`, `gotia.Audit` and `gotia.OpenConfig` are the
 library forms of the other commands.
 
 ## Limits
