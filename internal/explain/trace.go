@@ -25,6 +25,7 @@ type trace struct {
 	locations     []string
 	flow          *flowIndex
 	partial       map[string]PartialFlow
+	shared        map[string]AssertionFlow
 }
 
 func (tr *trace) rewrite(path string) ([]byte, string, error) {
@@ -183,18 +184,7 @@ func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) [
 				hash, sources, issues := tr.flow.analyse(p.id, context)
 				c.Assertions = append(c.Assertions, hash)
 				c.Checks = append(c.Checks, loc+" "+hash)
-				if len(issues) > 0 {
-					// Table cases often share the same large unresolved slice.
-					// Index it once, separately from complete assertion paths.
-					id := digest(loc, hash, digest(sources...), digest(issues...))
-					tr.partial[id] = PartialFlow{ID: id, Site: loc, Assertion: hash, Sources: sources, Limits: issues}
-					c.PartialIDs = append(c.PartialIDs, id)
-					c.FlowLimits = append(c.FlowLimits, issues...)
-				} else {
-					for _, source := range sources {
-						c.Flows = append(c.Flows, source+" -> "+loc+" "+hash)
-					}
-				}
+				tr.recordFlow(c, loc, hash, sources, issues)
 			}
 		case kindEntry:
 			c.Functions = append(c.Functions, loc)
@@ -215,7 +205,7 @@ func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) [
 			}
 		}
 	}
-	for _, list := range []*[]string{&c.Flows, &c.FlowLimits, &c.Checks, &c.PartialIDs} {
+	for _, list := range []*[]string{&c.Flows, &c.FlowLimits, &c.Checks, &c.FlowIDs, &c.PartialIDs} {
 		slices.Sort(*list)
 		*list = slices.Compact(*list)
 	}
@@ -225,4 +215,31 @@ func (tr *trace) decode(c *Case, seen map[int]bool, contexts map[int][]string) [
 	slices.Sort(c.Assertions)
 	c.Assertions = slices.Compact(c.Assertions)
 	return mutations
+}
+
+// Keep short complete paths inline for readers. Large integration tests
+// can otherwise repeat hundreds of the same source strings for each row.
+// This only affects presentation. Comparison uses assertion hashes.
+const inlineSources = 64
+
+func (tr *trace) recordFlow(c *Case, loc, hash string, sources, issues []string) {
+	if len(issues) == 0 && len(sources) <= inlineSources {
+		for _, source := range sources {
+			c.Flows = append(c.Flows, source+" -> "+loc+" "+hash)
+		}
+		return
+	}
+	id := digest(loc, hash, digest(sources...), digest(issues...))
+	flow := AssertionFlow{ID: id, Site: loc, Assertion: hash, Sources: sources, Limits: issues}
+	if len(issues) > 0 {
+		tr.partial[id] = flow
+		c.PartialIDs = append(c.PartialIDs, id)
+		c.FlowLimits = append(c.FlowLimits, issues...)
+		return
+	}
+	if tr.shared == nil {
+		tr.shared = make(map[string]AssertionFlow)
+	}
+	tr.shared[id] = flow
+	c.FlowIDs = append(c.FlowIDs, id)
 }

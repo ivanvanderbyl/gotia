@@ -22,19 +22,20 @@ import (
 // flowIndex belongs to one test binary. Use the augmented package first so
 // internal tests and external callers refer to the same production objects.
 type flowIndex struct {
-	prog      *ssa.Program
-	files     map[string]*ast.File
-	owners    map[ast.Node]*ssa.Function
-	refs      map[ast.Expr]ssa.Value
-	constants map[ast.Expr]*ssa.Const
-	literals  map[*types.Var]string
-	rows      map[ssa.Value]string
-	calls     map[string][]ssa.CallInstruction
-	sites     map[int]sink
-	deps      map[string]string
-	cache     map[flowContext]flowResult
-	transfers map[resultSlot]transfer
-	effects   map[*ssa.Function]libraryEffect
+	prog            *ssa.Program
+	files           map[string]*ast.File
+	owners          map[ast.Node]*ssa.Function
+	refs            map[ast.Expr]ssa.Value
+	constants       map[ast.Expr]*ssa.Const
+	literals        map[*types.Var]string
+	rows            map[ssa.Value]string
+	calls           map[string][]ssa.CallInstruction
+	sites           map[int]sink
+	deps            map[string]string
+	cache           map[flowContext]flowResult
+	transfers       map[resultSlot]transfer
+	effects         map[*ssa.Function]libraryEffect
+	universeEscapes bool
 }
 type flowContext struct {
 	id    int
@@ -156,11 +157,14 @@ func (a *flowIndex) index(fn *ssa.Function) {
 // SSA values. A value in two calls to the same function has two identities.
 type frame struct {
 	fn         *ssa.Function
+	site       ssa.CallInstruction
 	parent     *frame
 	args       []ssa.Value
 	bindings   []ssa.Value
 	captured   *frame
 	receiver   node
+	stored     bool        // callback reached through a constructor field
+	edges      []node      // inputs at recursive calls
 	callback   []ssa.Value // inputs to a library-supplied callback argument
 	resultSlot int         // one-based, zero outside a return slice
 }
@@ -197,7 +201,7 @@ func (n node) resolve() node {
 }
 func bind(fn *ssa.Function, site ssa.CallInstruction, parent *frame) *frame {
 	c := site.Common()
-	f := &frame{fn: fn, parent: parent, args: c.Args}
+	f := &frame{fn: fn, site: site, parent: parent, args: c.Args}
 	if c.IsInvoke() {
 		f.args = append([]ssa.Value{c.Value}, c.Args...)
 	}
@@ -212,7 +216,33 @@ func bind(fn *ssa.Function, site ssa.CallInstruction, parent *frame) *frame {
 	return f
 }
 
+// A call has one activation even when several result slots, guards or
+// aliases reach it. Share that activation only within the same caller.
+type activation struct {
+	parent *frame
+	site   ssa.CallInstruction
+	fn     *ssa.Function
+}
+
+func (s *sliceFlow) enter(fn *ssa.Function, site ssa.CallInstruction, parent *frame) *frame {
+	k := activation{parent, site, fn}
+	if f := s.frames[k]; f != nil {
+		return f
+	}
+	if s.frames == nil {
+		s.frames = make(map[activation]*frame)
+	}
+	f := bind(fn, site, parent)
+	s.frames[k] = f
+	return f
+}
+
+const flowBudget = 12000
+
 type sliceFlow struct {
+	frames    map[activation]*frame
+	callbacks map[node]*ssa.Function
+	closures  map[node][]*frame
 	*flowIndex
 	memo            map[node]string
 	active          map[node]bool
@@ -309,6 +339,11 @@ func (s *sliceFlow) value(n node) string {
 	if name := s.rows[n.v]; name != "" {
 		return digest("row", name)
 	}
+	// Constants and package objects are independent of the calling context.
+	switch n.v.(type) {
+	case *ssa.Const, *ssa.Builtin, *ssa.Function, *ssa.Global:
+		n.f = nil
+	}
 	if k := s.memo[n]; k != "" {
 		return k
 	}
@@ -316,7 +351,7 @@ func (s *sliceFlow) value(n node) string {
 		return digest("loop", n.v.Type().String())
 	}
 	s.steps++
-	if s.steps > 12000 || len(s.active) > 160 {
+	if s.steps > flowBudget || len(s.active) > 160 {
 		s.issues["data flow budget exceeded"] = true
 		return "limit"
 	}
@@ -356,7 +391,10 @@ func (s *sliceFlow) visit(n node) string {
 			for _, b := range fn.Parent().Blocks {
 				for _, ins := range b.Instrs {
 					if cl, ok := ins.(*ssa.MakeClosure); ok && cl.Fn == fn {
-						return s.value(node{cl.Bindings[slices.Index(fn.FreeVars, v)], &frame{fn: fn.Parent()}})
+						if n.f.captured == nil {
+							n.f.captured = &frame{fn: fn.Parent()}
+						}
+						return s.value(node{cl.Bindings[slices.Index(fn.FreeVars, v)], n.f.captured})
 					}
 				}
 			}
@@ -395,6 +433,10 @@ func (s *sliceFlow) visit(n node) string {
 		return digest(v.Op.String(), sub(v.X), sub(v.Y))
 	case *ssa.UnOp:
 		if v.Op == token.MUL {
+			if g, ok := v.X.(*ssa.Global); ok && g.String() == "go/types.Universe" && !s.universeEscapes {
+				s.sources["go/types.Universe (lookup)"] = true
+				return digest("scope", g.String())
+			}
 			if addr, ok := v.X.(*ssa.FieldAddr); ok {
 				if val := storedField(addr.X, addr.Field, v, n.f); val.v != nil {
 					s.field(addr.X.Type(), addr.Field)
@@ -414,6 +456,9 @@ func (s *sliceFlow) visit(n node) string {
 		}
 		if v.Op == token.ARROW {
 			if key, ok := s.receive(v, n.f); ok {
+				return key
+			}
+			if key, ok := s.joinedReceive(v, n.f); ok {
 				return key
 			}
 			s.issues["channel receive"] = true
@@ -471,6 +516,9 @@ func (s *sliceFlow) target(c *ssa.CallCommon, f *frame) *ssa.Function {
 	if fn := c.StaticCallee(); fn != nil {
 		return fn
 	}
+	if fn := s.callbacks[node{c.Value, f}]; fn != nil {
+		return fn
+	}
 	n := projection(node{c.Value, f})
 	if c.IsInvoke() {
 		if box, ok := n.v.(*ssa.MakeInterface); ok {
@@ -496,6 +544,9 @@ func (s *sliceFlow) result(parent *frame, call *ssa.Call, slot int) string {
 		name = fn.String()
 	case c.IsInvoke():
 		name = c.Method.FullName()
+		if key, ok := s.hashSnapshot(call, parent, slot); ok {
+			return key
+		}
 		s.issues["unresolved dispatch "+name] = true
 	default:
 		if _, ok := c.Value.(*ssa.Builtin); !ok {
@@ -506,8 +557,10 @@ func (s *sliceFlow) result(parent *frame, call *ssa.Call, slot int) string {
 	label := fmt.Sprintf("%s result[%d]", name, slot)
 	parts := []string{label}
 	if fn != nil && len(fn.Blocks) > 0 {
-		f := bind(fn, call, parent)
+		f := s.enter(fn, call, parent)
+		prior := f.resultSlot
 		f.resultSlot = slot + 1
+		defer func() { f.resultSlot = prior }()
 		var recursive *frame
 		for prev := parent; prev != nil; prev = prev.parent {
 			if prev.fn == fn {
@@ -576,10 +629,26 @@ func (s *sliceFlow) returnKey(f *frame, slot int) string {
 	return digest(parts...)
 }
 
+// All captured cells share the same set of invocations. Resolve them
+// once per closure allocation in its enclosing activation.
+func (s *sliceFlow) invocations(cl *ssa.MakeClosure, env *frame) []*frame {
+	k := node{cl, env}
+	if frames, ok := s.closures[k]; ok {
+		return frames
+	}
+	if s.closures == nil {
+		s.closures = make(map[node][]*frame)
+	}
+	s.closures[k] = nil
+	frames := s.closureFrames(cl, env, k, 0)
+	s.closures[k] = frames
+	return frames
+}
+
 // Closures can call another closure captured from an outer scope.
 // Keep the call argument frame separate from the captured environment.
 func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth int) []*frame {
-	if depth > 32 || s.steps > 12000 {
+	if depth > 32 || s.steps > flowBudget {
 		s.issues["closure budget exceeded"] = true
 		return nil
 	}
@@ -587,11 +656,15 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 	var frames []*frame
 	for _, use := range *v.Referrers() {
 		switch u := use.(type) {
+		case *ssa.MakeInterface:
+			frames = append(frames, s.closureFrames(u, env, target, depth+1)...)
 		case *ssa.ChangeType:
 			frames = append(frames, s.closureFrames(u, env, target, depth+1)...)
 		case *ssa.Store:
 			if _, ok := u.Addr.(*ssa.Alloc); ok && u.Val == v {
 				frames = append(frames, s.closureFrames(u.Addr, env, target, depth+1)...)
+			} else if u.Val == v {
+				frames = append(frames, typeCheckCallbacks(u, env, target)...)
 			}
 		case *ssa.UnOp:
 			if u.Op == token.MUL {
@@ -614,7 +687,7 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 			fn := cl.Fn.(*ssa.Function)
 			switch {
 			case u.Common().Value == v:
-				cf := bind(fn, u, env)
+				cf := s.enter(fn, u, env)
 				cf.captured = target.f
 				cf.bindings = cl.Bindings
 				frames = append(frames, cf)
@@ -629,6 +702,15 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 					cf.args = append(cf.args, u.Common().Value)
 				}
 				frames = append(frames, cf)
+			default:
+				if call, ok := u.(*ssa.Call); ok && syncCallback(call, cl) {
+					cf := s.enter(fn, call, env)
+					cf.args = nil
+					cf.captured, cf.bindings = target.f, cl.Bindings
+					frames = append(frames, cf)
+				} else if call, ok := u.(*ssa.Call); ok && len(fn.Params) > 0 {
+					frames = append(frames, s.storedCallback(call, v, env, target)...)
+				}
 			}
 		}
 	}
@@ -649,7 +731,7 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 		}
 		seen[n] = true
 		s.steps++
-		if depth > 48 || s.steps > 12000 {
+		if depth > 48 || s.steps > flowBudget {
 			s.issues["alias budget exceeded"] = true
 			return
 		}
@@ -680,8 +762,18 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 						continue
 					}
 					fn := r.Fn.(*ssa.Function)
-					contexts := s.closureFrames(r, n.f, node{r, n.f}, 0)
+					contexts := s.invocations(r, n.f)
 					for _, cf := range contexts {
+						if cf.stored {
+							for current := cf; current != nil && current != cf.captured; current = current.parent {
+								if current.site != nil {
+									parts = append(parts, s.guards(current.site.Block(), current.parent))
+								}
+							}
+						}
+						for _, edge := range cf.edges {
+							parts = append(parts, s.value(edge))
+						}
 						walk(node{fn.FreeVars[i], cf}, path, depth+1)
 					}
 					if len(contexts) == 0 {
@@ -697,7 +789,7 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 				if _, ok := r.(*ssa.Go); ok {
 					s.issues["concurrent pointer access"] = true
 				}
-				if effect, ok := s.bufferEffect(n, r, fn, path); ok {
+				if effect, ok := s.bufferEffect(n, r, fn, path, func(use ssa.Instruction) bool { return n.f != root.f || before(use) }); ok {
 					if effect != "" {
 						parts = append(parts, digest(instructionOrder(r), effect))
 					}
@@ -719,7 +811,7 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 					}
 					continue
 				}
-				f := bind(fn, r, n.f)
+				f := s.enter(fn, r, n.f)
 				for i, arg := range f.args {
 					if arg == n.v && i < len(fn.Params) {
 						cycle := false

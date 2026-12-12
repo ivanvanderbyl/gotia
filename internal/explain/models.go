@@ -142,16 +142,23 @@ func storedField(ptr ssa.Value, field int, load *ssa.UnOp, f *frame) node {
 }
 
 func dominatingStore(store *ssa.Store, load *ssa.UnOp) ssa.Value {
-	if store == nil || !store.Block().Dominates(load.Block()) {
-		return nil
+	if store != nil && dominatesInstruction(store, load) {
+		return store.Val
+	}
+	return nil
+}
+
+func dominatesInstruction(store, load ssa.Instruction) bool {
+	if !store.Block().Dominates(load.Block()) {
+		return false
 	}
 	if store.Block() == load.Block() {
 		list := store.Block().Instrs
 		if slices.Index(list, ssa.Instruction(store)) >= slices.Index(list, ssa.Instruction(load)) {
-			return nil
+			return false
 		}
 	}
-	return store.Val
+	return true
 }
 
 // Resolve only exact projections. A failed projection falls back to the
@@ -177,6 +184,10 @@ func projection(n node) node {
 			if x.Op != token.MUL {
 				return n
 			}
+			if origin := capturedDefinition(x, n.f); origin.v != nil {
+				n = origin
+				continue
+			}
 			v := singleDefinition(x.X, x)
 			if addr, ok := x.X.(*ssa.FieldAddr); ok {
 				if origin := storedField(addr.X, addr.Field, x, n.f); origin.v != nil {
@@ -199,7 +210,7 @@ func projection(n node) node {
 // A formatted write carries the format and variadic arguments into later
 // String/Bytes/Len reads. Unknown methods still escape to the ordinary
 // opaque-call check.
-func (s *sliceFlow) bufferEffect(n node, call ssa.CallInstruction, fn *ssa.Function, path string) (string, bool) {
+func (s *sliceFlow) bufferEffect(n node, call ssa.CallInstruction, fn *ssa.Function, path string, before func(ssa.Instruction) bool) (string, bool) {
 	if fn == nil {
 		return "", false
 	}
@@ -215,6 +226,29 @@ func (s *sliceFlow) bufferEffect(n node, call ssa.CallInstruction, fn *ssa.Funct
 		return "", false
 	}
 	name := fn.String()
+	if name == "encoding/gob.NewEncoder" {
+		writer, ok := projection(n).v.(*ssa.MakeInterface)
+		if !ok || writer.X.Type().String() != "*bytes.Buffer" {
+			return "", false
+		}
+		enc, ok := call.(*ssa.Call)
+		if !ok {
+			return "", false
+		}
+		parts := []string{path, name}
+		for _, use := range *enc.Referrers() {
+			if _, ok := use.(*ssa.DebugRef); ok || !before(use) {
+				continue
+			}
+			write, ok := use.(*ssa.Call)
+			if !ok || write.Call.StaticCallee() == nil || write.Call.StaticCallee().String() != "(*encoding/gob.Encoder).Encode" || write.Call.Args[0] != enc {
+				return "", false
+			}
+			s.sources["(*encoding/gob.Encoder).Encode write"] = true
+			parts = append(parts, instructionOrder(write), s.guards(write.Block(), n.f), s.value(node{write.Call.Args[1], n.f}))
+		}
+		return digest(parts...), true
+	}
 	if bufferSnapshot(name) || name == "(*bytes.Buffer).Bytes" {
 		return "", true
 	}
@@ -316,8 +350,14 @@ func (a *flowIndex) effectFor(fn *ssa.Function) (libraryEffect, bool) {
 	}
 	var effect libraryEffect
 	switch fn.String() {
-	case "encoding/json/v2.Unmarshal", "encoding/json.Unmarshal", "encoding/json/v2.UnmarshalDecode":
+	case "(*go/types.Config).Check":
+		effect = libraryEffect{4, true}
+	case "(*encoding/json.Decoder).Decode", "encoding/json/v2.Unmarshal", "encoding/json.Unmarshal", "encoding/json/v2.UnmarshalDecode":
 		effect = libraryEffect{1, true}
+	case "(*sync.Mutex).Lock", "(*sync.Mutex).Unlock", "(*sync.RWMutex).Lock", "(*sync.RWMutex).Unlock", "(*sync.RWMutex).RLock", "(*sync.RWMutex).RUnlock":
+		// Synchronisation affects the lock itself. Retain the operation
+		// and guard. Conflicting writes to protected data remain separate.
+		effect = libraryEffect{0, true}
 	case "(*go/scanner.Scanner).Init", "slices.Sort", "slices.Reverse", "sort.Ints", "sort.Strings", "sort.Float64s":
 		effect = libraryEffect{0, true}
 	case "(*go/scanner.Scanner).Scan":

@@ -761,25 +761,48 @@ different evidence even if both fields currently contain the same number.
 A result from a dependency can contribute to the assertion fingerprint
 even though branch coverage and mutation probes target the package under test.
 
-The JSON field `assertion_flows` links possible sources (including result
-slots and named fields) to reached checks and their fingerprints. A flow
-is a static dependency. It does not prove that a particular branch ran.
+In JSON, `assertion_flows` links possible sources (including result slots
+and named fields) to reached checks and their fingerprints. For checks
+with more than 64 sources, follow each `shared_flow_ids` entry to the
+matching `id` in the package's `shared_flows`. Each entry contains the
+site, assertion fingerprint and sorted source list. A case can use both
+forms. A flow is a static dependency. It does not prove that a particular
+branch ran.
+
 Calls outside the workspace generally contribute their identity, receiver,
 arguments and result slot. These are marked opaque. Models for common
 library operations include JSON decoding, collection comparisons and
 writes into local `strings.Builder` and `bytes.Buffer` values. The analysis
 also follows JSON decoder destinations, scanner inputs and diagnostics,
-and in-place sorting of local slices.
+and in-place sorting of local slices. For a local SHA-256, SHA-512 or
+FNV hash, it tracks writes before `Sum`, including writes through helper
+parameters and captured variables. An unknown escape prevents this
+shortcut. Gob encoders writing to a local buffer and the Go type checker's
+diagnostic and import callbacks also have explicit models.
 
 For straight-line functions with scalar results, gotia caches which
 arguments contribute to each return slot. It reuses a result within an
 assertion only when the contributing argument fingerprints match.
 Branches, pointer reads and dynamic dispatch still use the full traversal.
+Within an assertion, repeated visits to the same call site from the same
+caller share one set of bindings. A closure in a single-assignment cell
+can be resolved through captures. For a constructor that stores a callback
+on a fresh receiver, gotia follows that receiver to calls of the field,
+including through `sync.Once.Do` and `sync.WaitGroup.Go` closures.
+Reassignment or escape prevents the field binding.
 
 For a fresh local channel, gotia can follow a primitive value from one send
 to one receive, including a send in a directly called goroutine. It must
 account for all uses of that channel. Multiple sends, unknown consumers,
 channel closure and selects prevent this shortcut.
+
+A separate model covers a local channel with one worker function launched
+using `WaitGroup.Go`, a single send site, and a read after `Wait` and
+`close`. The worker can run for each loop iteration. The result depends
+on the possible sends and their conditions, including the possibility of
+reading the zero value. Gotia makes no prediction about scheduling or
+which worker finishes first. Tracking lock operations does not establish
+race freedom.
 
 For recursive functions that only compute values, gotia can link a call
 back to the same result slot and track its transformed arguments. Unknown
@@ -814,7 +837,9 @@ After a complete baseline run, gotia intersects the lists of cases sharing
 these observations. If only the case itself remains, `distinguishing_evidence`
 lists the observations that ruled out every peer. This one-way check is
 disabled for limited runs, unsuccessful baselines and unsupported table
-values. A partial match never establishes redundancy.
+values. Complete cases marked `overlapping` also retain this evidence when
+available. Collective coverage can miss a combination of observations
+that only one test exercises. A partial match never establishes redundancy.
 
 With `--mutate`, gotia reruns each passing case with complete flows against
 each non-loop condition the case evaluated, one mutation at a time. It

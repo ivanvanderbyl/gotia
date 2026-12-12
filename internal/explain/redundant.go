@@ -304,6 +304,9 @@ func comparePackage(pkg *meta.Package, opts RedundantOptions) (*Comparison, erro
 		}
 		p.Cases = append(p.Cases, c)
 	}
+	for _, id := range slices.Sorted(maps.Keys(tr.shared)) {
+		p.SharedFlows = append(p.SharedFlows, tr.shared[id])
+	}
 	for _, id := range slices.Sorted(maps.Keys(tr.partial)) {
 		p.PartialFlows = append(p.PartialFlows, tr.partial[id])
 	}

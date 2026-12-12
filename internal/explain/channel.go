@@ -78,3 +78,120 @@ func (s *sliceFlow) receive(read *ssa.UnOp, f *frame) (string, bool) {
 	s.sources[sender.fn.String()+" channel send"] = true
 	return digest("receive", s.value(node{send.X, sender}), s.guards(send.Block(), sender)), true
 }
+
+// A joined fan-in has a different contract from a point-to-point send.
+// The first result can be any worker's value, or the zero value if no
+// worker sent. Preserve the producer, its guard, the iteration and the
+// zero alternative. Do not infer which worker ran first.
+func (s *sliceFlow) joinedReceive(read *ssa.UnOp, f *frame) (string, bool) {
+	load, ok := read.X.(*ssa.UnOp)
+	if !ok || beforeRead(read)(read) {
+		return "", false
+	}
+	cell, ok := load.X.(*ssa.Alloc)
+	if !ok {
+		return "", false
+	}
+	channel, ok := capturedDefinition(load, f).v.(*ssa.MakeChan)
+	if !ok {
+		return "", false
+	}
+	for _, use := range *channel.Referrers() {
+		switch i := use.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Store:
+			if i.Addr != cell {
+				return "", false
+			}
+		default:
+			return "", false
+		}
+	}
+	var closeCall, launch, wait *ssa.Call
+	var producer *ssa.MakeClosure
+	var send *ssa.Send
+	for _, use := range *cell.Referrers() {
+		switch i := use.(type) {
+		case *ssa.DebugRef, *ssa.Store:
+		case *ssa.UnOp:
+			for _, ref := range *i.Referrers() {
+				if _, ok := ref.(*ssa.DebugRef); ok || ref == read {
+					continue
+				}
+				call, ok := ref.(*ssa.Call)
+				if !ok || closeCall != nil {
+					return "", false
+				}
+				b, ok := call.Call.Value.(*ssa.Builtin)
+				if !ok || b.Name() != "close" {
+					return "", false
+				}
+				closeCall = call
+			}
+		case *ssa.MakeClosure:
+			if producer != nil {
+				return "", false
+			}
+			producer = i
+			for _, ref := range *i.Referrers() {
+				if _, ok := ref.(*ssa.DebugRef); ok {
+					continue
+				}
+				call, ok := ref.(*ssa.Call)
+				if !ok || launch != nil || call.Call.StaticCallee() == nil || call.Call.StaticCallee().String() != "(*sync.WaitGroup).Go" {
+					return "", false
+				}
+				launch = call
+			}
+			for j, v := range i.Bindings {
+				if v != cell {
+					continue
+				}
+				for _, ref := range *i.Fn.(*ssa.Function).FreeVars[j].Referrers() {
+					if _, ok := ref.(*ssa.DebugRef); ok {
+						continue
+					}
+					r, ok := ref.(*ssa.UnOp)
+					if !ok {
+						return "", false
+					}
+					for _, u := range *r.Referrers() {
+						if _, ok := u.(*ssa.DebugRef); ok {
+							continue
+						}
+						w, ok := u.(*ssa.Send)
+						if !ok || w.Chan != r || send != nil || beforeRead(w)(w) {
+							return "", false
+						}
+						send = w
+					}
+				}
+			}
+		default:
+			return "", false
+		}
+	}
+	if send == nil || launch == nil || closeCall == nil || !dominatesInstruction(closeCall, read) {
+		return "", false
+	}
+	group, ok := launch.Call.Args[0].(*ssa.Alloc)
+	if !ok {
+		return "", false
+	}
+	for _, use := range *group.Referrers() {
+		if _, ok := use.(*ssa.DebugRef); ok || use == launch {
+			continue
+		}
+		w, ok := use.(*ssa.Call)
+		if !ok || wait != nil || w.Call.StaticCallee() == nil || w.Call.StaticCallee().String() != "(*sync.WaitGroup).Wait" {
+			return "", false
+		}
+		wait = w
+	}
+	if wait == nil || !dominatesInstruction(wait, closeCall) || !beforeRead(wait)(launch) || beforeRead(launch)(wait) {
+		return "", false
+	}
+	cf := &frame{fn: send.Parent(), parent: f, captured: f, bindings: producer.Bindings}
+	s.sources[cf.fn.String()+" joined channel send or zero"] = true
+	return digest("joined receive or zero", read.Type().String(), s.value(node{channel.Size, f}), s.guards(launch.Block(), f), s.value(node{send.X, cf}), s.guards(send.Block(), cf)), true
+}

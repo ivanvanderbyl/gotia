@@ -1,0 +1,147 @@
+//go:build go1.27
+
+package explain
+
+import (
+	"fmt"
+
+	"golang.org/x/tools/go/ssa"
+)
+
+// Only a concrete, known constructor establishes the hash.Hash contract.
+// Follow the object forward from creation, including writer conversions,
+// captured cells, and helper parameters, to account for preceding writes.
+// An unknown escape invalidates the snapshot.
+func (s *sliceFlow) hashSnapshot(read *ssa.Call, f *frame, slot int) (string, bool) {
+	c := read.Common()
+	if c.Method.Name() != "Sum" || len(c.Args) != 1 {
+		return "", false
+	}
+	root := projection(node{c.Value, f})
+	ctor, ok := root.v.(*ssa.Call)
+	if !ok || ctor.Call.StaticCallee() == nil {
+		return "", false
+	}
+	name := ctor.Call.StaticCallee().String()
+	switch name {
+	case "crypto/sha256.New", "crypto/sha256.New224", "crypto/sha512.New", "crypto/sha512.New384", "crypto/sha512.New512_224", "crypto/sha512.New512_256", "hash/fnv.New32", "hash/fnv.New32a", "hash/fnv.New64", "hash/fnv.New64a":
+	default:
+		return "", false
+	}
+	cuts := map[*frame]ssa.Instruction{f: read}
+	for parent := f; parent != root.f; parent = parent.parent {
+		if parent == nil || parent.site == nil {
+			return "", false
+		}
+		cuts[parent.parent] = parent.site
+	}
+	parts := []string{name, "Sum", fmt.Sprint(slot), s.value(node{c.Args[0], f})}
+	seen := map[node]bool{}
+	var walk func(node, string, int) bool
+	walk = func(n node, path string, depth int) bool {
+		if seen[n] {
+			return true
+		}
+		seen[n] = true
+		s.steps++
+		if depth > 48 || s.steps > flowBudget || n.v.Referrers() == nil {
+			return false
+		}
+		cut := cuts[n.f]
+		before := beforeRead(cut)
+		next := func(v ssa.Value) bool { return walk(node{v, n.f}, path, depth+1) }
+		for _, ref := range *n.v.Referrers() {
+			if ref != cut && !before(ref) {
+				continue
+			}
+			switch u := ref.(type) {
+			case *ssa.DebugRef:
+			case *ssa.ChangeInterface:
+				if !next(u) {
+					return false
+				}
+			case *ssa.Store:
+				if u.Addr == n.v && u.Val == ctor {
+					continue
+				}
+				if _, ok := u.Addr.(*ssa.Alloc); !ok || u.Val != n.v || !next(u.Addr) {
+					return false
+				}
+			case *ssa.UnOp:
+				if capturedDefinition(u, n.f).v != ctor || !next(u) {
+					return false
+				}
+			case *ssa.MakeClosure:
+				frames := s.invocations(u, n.f)
+				if len(frames) == 0 {
+					return false
+				}
+				for i, b := range u.Bindings {
+					if b != n.v {
+						continue
+					}
+					for _, cf := range frames {
+						if cf.site == nil {
+							return false
+						}
+						if !before(cf.site) {
+							continue
+						}
+						if !walk(node{cf.fn.FreeVars[i], cf}, digest(path, instructionOrder(cf.site), s.guards(cf.site.Block(), cf.parent)), depth+1) {
+							return false
+						}
+					}
+				}
+			case *ssa.Call:
+				cc := u.Common()
+				method := ""
+				args := cc.Args
+				if cc.IsInvoke() && cc.Value == n.v {
+					method = cc.Method.Name()
+					switch method {
+					case "Sum", "Size", "BlockSize":
+						continue
+					case "Write", "Reset":
+					default:
+						return false
+					}
+				} else if fn := cc.StaticCallee(); fn != nil {
+					if len(fn.Blocks) > 0 {
+						cf := s.enter(fn, u, n.f)
+						for i, arg := range cc.Args {
+							if arg == n.v && (i >= len(fn.Params) || !walk(node{fn.Params[i], cf}, digest(path, instructionOrder(u), s.guards(u.Block(), n.f)), depth+1)) {
+								return false
+							}
+						}
+						continue
+					}
+					method = fn.String()
+					switch method {
+					case "fmt.Fprintf", "fmt.Fprint", "fmt.Fprintln", "io.WriteString":
+						if len(args) == 0 || args[0] != n.v {
+							return false
+						}
+						args = args[1:]
+					default:
+						return false
+					}
+				} else {
+					return false
+				}
+				s.sources[name+" "+method+" write"] = true
+				parts = append(parts, path, instructionOrder(u), method, s.guards(u.Block(), n.f))
+				for _, arg := range args {
+					parts = append(parts, s.value(node{arg, n.f}))
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !walk(root, "", 0) {
+		return "", false
+	}
+	s.sources[name+" Sum snapshot"] = true
+	return digest(parts...), true
+}

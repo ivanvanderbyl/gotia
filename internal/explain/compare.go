@@ -20,22 +20,26 @@ type Redundancy struct {
 
 // Comparison covers the cases run in one test binary.
 type Comparison struct {
-	Package      string        `json:"package"`
-	Cases        []Case        `json:"cases"`
-	Limits       []string      `json:"limits"`
-	Cover        []string      `json:"suggested_cover"`
-	PartialFlows []PartialFlow `json:"partial_flows,omitzero"`
+	Package      string          `json:"package"`
+	Cases        []Case          `json:"cases"`
+	Limits       []string        `json:"limits"`
+	Cover        []string        `json:"suggested_cover"`
+	SharedFlows  []AssertionFlow `json:"shared_flows,omitzero"`
+	PartialFlows []PartialFlow   `json:"partial_flows,omitzero"`
 }
 
-// PartialFlow records an unresolved slice shared by one or more cases.
-// Its ID covers the evidence and limits, not just the assertion hash.
-type PartialFlow struct {
+// AssertionFlow records a slice once per package. Its ID covers the site,
+// sources and any limits, so equal assertion hashes can have different IDs.
+type AssertionFlow struct {
 	ID        string   `json:"id"`
 	Site      string   `json:"site"`
 	Assertion string   `json:"assertion"`
 	Sources   []string `json:"sources"`
-	Limits    []string `json:"limits"`
+	Limits    []string `json:"limits,omitzero"`
 }
+
+// PartialFlow is an assertion with unresolved dependencies.
+type PartialFlow = AssertionFlow
 
 // Case is one isolated leaf test. The evidence lists form its observed fingerprint.
 type Case struct {
@@ -51,6 +55,7 @@ type Case struct {
 	Distinguishes []string      `json:"distinguishing_evidence,omitzero"`
 	Checks        []string      `json:"assertion_sites,omitzero"`
 	Flows         []string      `json:"assertion_flows,omitzero"`
+	FlowIDs       []string      `json:"shared_flow_ids,omitzero"`
 	PartialIDs    []string      `json:"partial_flow_ids,omitzero"`
 	FlowLimits    []string      `json:"flow_limits,omitzero"`
 	Assertions    []string      `json:"assertions"`
@@ -87,20 +92,21 @@ const incompleteFlow = "incomplete data flow"
 // When assertion analysis is incomplete, one direction of the comparison
 // is still decidable. A covering case must have every baseline observation.
 // Intersect owner lists, rarest first, retaining an explicit certificate.
+// Preserve that certificate for complete cases with collective overlap.
 // Never infer equality or provide a reduction from this weaker evidence.
 func (p *Comparison) distinguish() {
 	if len(p.Limits) > 0 || len(p.Cases) < 2 {
 		return
 	}
-	partial := false
+	needed := false
 	for _, c := range p.Cases {
-		if c.Status == incompleteFlow {
-			partial = true
+		if c.Status == incompleteFlow || c.Class == "overlapping" {
+			needed = true
 		} else if c.Status != "pass" {
 			return
 		}
 	}
-	if !partial {
+	if !needed {
 		return
 	}
 	owners := map[string][]int{}
@@ -111,7 +117,7 @@ func (p *Comparison) distinguish() {
 	}
 	for i := range p.Cases {
 		c := &p.Cases[i]
-		if c.Status != incompleteFlow || len(c.Functions) == 0 || len(c.Checks) == 0 {
+		if (c.Status != incompleteFlow && c.Class != "overlapping") || len(c.Functions) == 0 || len(c.Checks) == 0 {
 			continue
 		}
 		obs := c.observations()
@@ -131,7 +137,9 @@ func (p *Comparison) distinguish() {
 			}
 			proof = append(proof, key)
 			if len(candidates) == 1 {
-				c.Class = "distinct"
+				if c.Status == incompleteFlow {
+					c.Class = "distinct"
+				}
 				c.Distinguishes = proof
 				break
 			}

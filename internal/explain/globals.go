@@ -45,6 +45,13 @@ func (a *flowIndex) indexGlobals(p *packages.Package) {
 				return true
 			}
 			obj, ok := info.Uses[id].(*types.Var)
+			if ok && obj.Pkg() != nil && obj.Pkg().Path() == "go/types" && obj.Name() == "Universe" && obj.Parent() == obj.Pkg().Scope() {
+				// The predeclared scope is a stable input only when every
+				// reference in the workspace is a direct lookup.
+				if !lookupOnly(info, id, stack) {
+					a.universeEscapes = true
+				}
+			}
 			if ok && a.literals[obj] != "" && !a.readUse(info, obj, id, stack) {
 				delete(a.literals, obj)
 			}
@@ -174,4 +181,23 @@ func readsContainer(p *ssa.Parameter) bool {
 		}
 	}
 	return true
+}
+
+func lookupOnly(info *types.Info, id *ast.Ident, stack []ast.Node) bool {
+	var expr ast.Expr = id
+	for _, n := range slices.Backward(stack) {
+		switch x := n.(type) {
+		case *ast.ParenExpr:
+			expr = x
+		case *ast.SelectorExpr:
+			if x.Sel != id {
+				m := info.Selections[x]
+				return x.X == expr && m != nil && m.Obj().Name() == "Lookup"
+			}
+			expr = x
+		default:
+			return false
+		}
+	}
+	return false
 }

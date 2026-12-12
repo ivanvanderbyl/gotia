@@ -270,6 +270,11 @@ func (in *instrumented) checks(a *flowIndex) {
 		default:
 			return true
 		}
+		// Address-taken fields have a debug reference for the unary
+		// expression, not necessarily one for the selector itself.
+		if value := a.refs[read]; value != nil {
+			a.rows[value] = sel.Sel.Name
+		}
 		p := in.newProbe(probe{kind: "field", line: in.lineOf(sel.Pos()), expr: sel.Sel.Name})
 		row := rows[id.Obj]
 		if row == "" {
