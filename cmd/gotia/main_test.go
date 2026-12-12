@@ -60,3 +60,34 @@ func TestRunLinesRunsEveryLineAfterAFailure(t *testing.T) {
 		t.Errorf("invocations:\n%swant:\n%s", calls, want)
 	}
 }
+
+func TestRedundantCommand(t *testing.T) {
+	dir := t.TempDir()
+	for path, body := range map[string]string{
+		"go.mod":    "module demo\n\ngo 1.27\n",
+		"double.go": "package demo\nfunc Double(x int)int{return 2*x}\n",
+		"double_test.go": `package demo
+import "testing"
+func TestOriginal(t *testing.T){if Double(2)!=4{t.Fail()}}
+func TestRepeat(t *testing.T){if Double(2)!=4{t.Fail()}}
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := filepath.Join(t.TempDir(), "report.json")
+	if code := runRedundant([]string{"-C", dir, "--json", report, "-q", "./..."}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	data, err := os.ReadFile(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"covered_by": "TestOriginal"`) || !strings.Contains(string(data), `"classification": "duplicate"`) {
+		t.Errorf("unexpected report: %s", data)
+	}
+	if code := runRedundant([]string{"-C", dir, "--max-tests", "-1"}); code != 2 {
+		t.Fatalf("negative limit exited %d", code)
+	}
+}
