@@ -325,3 +325,44 @@ type (
 func Audit(plan *Plan, events io.Reader) (*AuditReport, error) {
 	return audit.Run(plan, events)
 }
+
+// Redundancy contains the observed evidence for the tests in each package.
+type Redundancy = explain.Redundancy
+
+// RedundantOptions configure Redundant. Base restricts the comparison to
+// packages selected by BuildPlan. Every case in those packages is a peer.
+type RedundantOptions struct {
+	Options
+	MaxTests int // maximum leaf cases per package, zero for all
+	Timeout  time.Duration
+	Mutate   bool
+	Timings  bool // report measured costs and weight the suggested cover by them
+	Log      io.Writer
+}
+
+// Redundant compares isolated test cases without changing test selection.
+func Redundant(opts RedundantOptions) (*Redundancy, error) {
+	dir := opts.Dir
+	if dir == "" {
+		dir = "."
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Since != "" || opts.BaseDir != "" || opts.HeadDir != "" {
+		return nil, errors.New("redundant supports a cumulative git base only")
+	}
+	var selection *Plan
+	if opts.Base != "" {
+		selection, err = BuildPlan(opts.Options)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return explain.Redundant(explain.RedundantOptions{
+		Dir: abs, Patterns: opts.Patterns, BuildFlags: opts.BuildFlags, Plan: selection,
+		MaxTests: opts.MaxTests, Timeout: opts.Timeout, Mutate: opts.Mutate,
+		Timings: opts.Timings, Log: opts.Log,
+	})
+}

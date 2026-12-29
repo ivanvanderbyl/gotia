@@ -99,3 +99,49 @@ func TestFlat(t *testing.T) {
 		}
 	})
 }
+
+func TestRedundantBaseKeepsUnchangedPeers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("indexes a checkout and builds a test binary")
+	}
+	dir := t.TempDir()
+	write := func(name, src string) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module fix\n\ngo 1.27\n")
+	for _, pkg := range []string{"one", "two"} {
+		write(pkg+"/calc.go", "package calc\nfunc Add(x int)int{return x+1}\n")
+		write(pkg+"/calc_test.go", "package calc\nimport \"testing\"\nfunc TestOriginal(t *testing.T){if Add(2)!=3{t.Fail()}}\n")
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "base"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, b)
+		}
+	}
+	opts := gotia.RedundantOptions{Options: gotia.Options{Dir: dir, Base: "HEAD", CacheDir: t.TempDir()}}
+	r, err := gotia.Redundant(opts)
+	if err != nil || len(r.Packages) != 0 {
+		t.Fatalf("clean checkout: %+v %v", r, err)
+	}
+	write("one/extra_test.go", "package calc\nimport \"testing\"\nfunc TestAdded(t *testing.T){if Add(2)!=3{t.Fail()}}\n")
+	r, err = gotia.Redundant(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Base == "" || r.Head == "" || len(r.Packages) != 1 || r.Packages[0].Package != "fix/one" || len(r.Packages[0].Cases) != 2 {
+		t.Fatalf("unexpected scope: %+v", r)
+	}
+	c := r.Packages[0].Cases[1]
+	if c.Name != "TestAdded" || c.Change != "added" || c.CoveredBy != "TestOriginal" || c.Class != "duplicate" {
+		t.Fatalf("changed case: %+v", c)
+	}
+}

@@ -349,10 +349,6 @@ func TestName(t *testing.T) {
 `,
 }
 
-// sourceReaders are the tests of fix/guard that read Go source from disk.
-// They run whenever a Go file changes, whatever the change is.
-var sourceReaders = []string{"TestImports", "TestOwner"}
-
 const whole = "*"
 
 type selection map[string][]string
@@ -361,6 +357,10 @@ func TestPlan(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs a fixture module for every case")
 	}
+	// sourceReaders are the tests of fix/guard that read Go source from disk.
+	// They run whenever a Go file changes, whatever the change is.
+	sourceReaders := []string{"TestImports", "TestOwner"}
+
 	replace := func(file, old, new string) func(map[string]string) {
 		return func(files map[string]string) {
 			if !strings.Contains(files[file], old) {
