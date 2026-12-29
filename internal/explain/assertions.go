@@ -8,6 +8,8 @@ import (
 	"go/ast"
 	"go/format"
 	"go/token"
+	"go/types"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
@@ -93,7 +95,7 @@ func definition(id *ast.Ident) ast.Expr {
 	return nil
 }
 
-func failureBlock(b *ast.BlockStmt) bool {
+func failureBlock(info *types.Info, b *ast.BlockStmt) bool {
 	for _, stmt := range b.List {
 		e, ok := stmt.(*ast.ExprStmt)
 		if !ok {
@@ -109,7 +111,9 @@ func failureBlock(b *ast.BlockStmt) bool {
 		}
 		switch s.Sel.Name {
 		case "Fatal", "Fatalf", "Error", "Errorf", "Fail", "FailNow":
-			return true
+			if method, ok := info.ObjectOf(s.Sel).(*types.Func); ok && method.Pkg() != nil && method.Pkg().Path() == "testing" {
+				return true
+			}
 		}
 	}
 	return false
@@ -118,6 +122,7 @@ func failureBlock(b *ast.BlockStmt) bool {
 // Locate conventional checks. Record a hit only if the check was reached,
 // rather than assigning every assertion in a table to every row.
 func (in *instrumented) checks(a *flowIndex) {
+	info := a.info[in.file]
 	fields := map[ast.Expr]bool{}
 	subtests := map[*ast.RangeStmt][]*ast.BlockStmt{}
 	names := map[ast.Node]bool{}
@@ -199,9 +204,9 @@ func (in *instrumented) checks(a *flowIndex) {
 		case *ast.IfStmt:
 			// A row may select the assertion via a guard and early return.
 			tableReads(fields, x.Cond)
-			if failureBlock(x.Body) {
+			if failureBlock(info, x.Body) {
 				p := marker(x.Cond, stack)
-				p.expr = operation(a.info[in.file], x.Cond)
+				p.expr = operation(info, x.Cond)
 				in.insert(p.id, x.Cond.Pos(), fmt.Sprintf("gotiaCheck(%d, ", p.id), false)
 				in.insert(p.id, x.Cond.End(), ")", true)
 			}
@@ -236,27 +241,19 @@ func (in *instrumented) checks(a *flowIndex) {
 	// Group reads by dynamic iteration. Two loops can exercise identical
 	// columns while pairing inputs with different expected values.
 	rows := map[*ast.RangeStmt]string{}
-	loops := map[*ast.Object]*ast.RangeStmt{}
 	ast.PreorderStack(in.file, nil, func(n ast.Node, stack []ast.Node) bool {
 		var id *ast.Ident
 		var read ast.Expr
 		var label string
 		switch x := n.(type) {
-		case *ast.RangeStmt:
-			for _, v := range []ast.Expr{x.Key, x.Value} {
-				if v, ok := v.(*ast.Ident); ok && rangeVariable(v) {
-					loops[v.Obj] = x
-				}
-			}
-			return true
 		case *ast.SelectorExpr:
-			if !fields[x] || a.methods[x] {
+			if a.methods[x] {
 				return true
 			}
 			id, _ = x.X.(*ast.Ident)
 			read, label = x, x.Sel.Name
 		case *ast.Ident:
-			if !fields[x] || !rangeVariable(x) {
+			if !fields[x] {
 				return true
 			}
 			// A struct column is captured separately. A method, however,
@@ -264,24 +261,47 @@ func (in *instrumented) checks(a *flowIndex) {
 			if sel, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && !a.methods[sel] {
 				return true
 			}
-			// Avoid instrumenting arbitrary counters in tight setup loops.
-			if len(subtests[loops[x.Obj]]) == 0 && !a.tables[loops[x.Obj]] {
-				return true
-			}
 			id, read = x, x
-			label = "$value"
-			if loop := loops[id.Obj]; loop != nil {
-				if key, ok := loop.Key.(*ast.Ident); ok && key.Obj == id.Obj {
-					label = "$key"
-				}
-			}
 		default:
 			return true
 		}
-		if id == nil || loops[id.Obj] == nil {
+		if id == nil || info.Uses[id] == nil {
 			return true
 		}
-		loop := loops[id.Obj]
+		// Assignment-form ranges reuse a variable outside the loop. Bind
+		// each read to the innermost range that assigns that same object.
+		matches := func(e ast.Expr) bool {
+			v, ok := e.(*ast.Ident)
+			return ok && info.ObjectOf(v) == info.Uses[id]
+		}
+		var loop *ast.RangeStmt
+		for _, ancestor := range slices.Backward(stack) {
+			if l, ok := ancestor.(*ast.RangeStmt); ok && id.Pos() > l.Body.Lbrace && (matches(l.Key) || matches(l.Value)) {
+				loop = l
+				break
+			}
+		}
+		if loop == nil {
+			return true
+		}
+		if read == id {
+			// Avoid instrumenting arbitrary counters in tight setup loops.
+			if len(subtests[loop]) == 0 && !a.tables[loop] {
+				return true
+			}
+			label = "$value"
+			if matches(loop.Key) {
+				label = "$key"
+			}
+		} else if !fields[read] {
+			// A row shortcut is valid only after installing a value probe.
+			if v := a.refs[read]; v != nil {
+				if _, ok := a.rows[v]; !ok {
+					a.rows[v] = rowInput{label, -1}
+				}
+			}
+			return true
+		}
 		// Wrap an addressable receiver via its original pointer. Passing
 		// a copy to a pointer method would silently discard its writes.
 		addressable := false
@@ -475,7 +495,10 @@ func gotiaDigest(v gotiaReflect.Value, depth int, remaining *int) string {
         gotiaSort.Strings(pairs)
         for _,pair:=range pairs{gotiaFmt.Fprintln(h,pair)}
     case gotiaReflect.Struct,gotiaReflect.Slice,gotiaReflect.Array:
-        if v.Kind()==gotiaReflect.Slice && v.IsNil(){gotiaFmt.Fprint(h,"nil");break}
+        if v.Kind()==gotiaReflect.Slice{
+            if v.IsNil(){gotiaFmt.Fprint(h,"nil");break}
+            gotiaFmt.Fprintf(h,"cap=%d:",v.Cap())
+        }
         var n int
         var at func(int) gotiaReflect.Value
         if v.Kind()==gotiaReflect.Struct{n,at=v.NumField(),v.Field}else{n,at=v.Len(),v.Index}

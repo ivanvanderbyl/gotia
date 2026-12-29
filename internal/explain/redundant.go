@@ -94,9 +94,9 @@ func pattern(name string) string {
 	return strings.Join(chunks, "/")
 }
 
-// Read the testing package's framed progress records, not log messages
-// that happen to contain PASS or FAIL. Require the exact leaf to finish.
-var resultLine = regexp.MustCompile("(?m)^\x16[ \t]*--- (PASS|FAIL|SKIP): (\\S+) \\(")
+// A test can print without a trailing newline. Match the framing byte
+// anywhere, consuming escaped markers in testing.T logs as literal text.
+var progress = regexp.MustCompile(`\x1b[\x1b\x16]|\x16(?:=== (RUN|NAME) +(\S+)\r?\n|[ \t]*--- (PASS|FAIL|SKIP): (\S+) \()`)
 
 // Only classify known runtime panics reported by the Go test runner.
 // User panics, crashes and unaffiliated failures remain inconclusive.
@@ -126,24 +126,55 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 	if err != nil && cmd.ProcessState == nil {
 		return r, err
 	}
+	root, _, _ := strings.Cut(name, "/")
+	started := map[string]bool{}
 	names := map[string]string{}
-	parents := map[string]bool{}
-	for _, m := range resultLine.FindAllSubmatch(out, -1) {
-		n := string(m[2])
-		if n == name {
-			r.status = strings.ToLower(string(m[1]))
-		}
-		names[n] = string(m[1])
-		for i, r := range n {
-			if r == '/' {
-				parents[n[:i]] = true
+	resumed := map[string]int{}
+	prefixes := map[string]bool{}
+	incomplete := false
+	for _, m := range progress.FindAllSubmatch(out, -1) {
+		switch string(m[1]) {
+		case "RUN":
+			n := string(m[2])
+			if started[n] || n != root && !strings.HasPrefix(n, root+"/") {
+				incomplete = true
+				continue
+			}
+			started[n] = true
+			for i, ch := range n {
+				if ch == '/' {
+					prefixes[n[:i]] = true
+				}
+			}
+		case "NAME":
+			resumed[string(m[2])]++
+		default:
+			if m[3] == nil { // escaped byte
+				continue
+			}
+			n := string(m[4])
+			if !started[n] || names[n] != "" {
+				incomplete = true
+			}
+			names[n] = string(m[3])
+			if n == name {
+				r.status = strings.ToLower(names[n])
 			}
 		}
 	}
-	for _, n := range slices.Sorted(maps.Keys(names)) {
-		if !parents[n] {
+	// Run restores the parent's NAME once per child, including when a
+	// parallel child pauses. A slash in a sibling's label does not. Logs
+	// can also switch NAME, so reject ambiguous parent counts.
+	children := 0
+	for _, n := range slices.Sorted(maps.Keys(started)) {
+		if prefixes[n] && (n == root || resumed[n] > 0) {
+			children += resumed[n]
+		} else {
 			r.leaves = append(r.leaves, n)
 		}
+	}
+	if incomplete || len(started) != len(names) || children != len(started)-1 {
+		r.status = "incomplete test output"
 	}
 	if mutant != "" {
 		// Mutation runs record only hits on the selected condition. A
@@ -161,7 +192,7 @@ func (tr *trace) run(name, mutant string, timeout time.Duration) (execution, err
 		if len(r.leaves) == 1 && names[r.leaves[0]] == "FAIL" {
 			switch cmd.ProcessState.ExitCode() {
 			case 1:
-				if strings.HasPrefix(name, r.leaves[0]+"/") && !bytes.Contains(out, []byte("\x16=== RUN   "+name+"\n")) && !bytes.Contains(out, []byte("panic:")) {
+				if strings.HasPrefix(name, r.leaves[0]+"/") && !started[name] && !bytes.Contains(out, []byte("panic:")) {
 					r.blocked = "parent failed before subtest"
 				}
 			case 2:

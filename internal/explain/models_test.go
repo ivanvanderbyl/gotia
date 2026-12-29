@@ -37,9 +37,13 @@ func Bytes(n int)string{
 }
 func Equal(x,y int)bool{return x+y>0}
 func Positive(x *int)bool{return *x>0}
+func Size(n,c int)int{b:=make([]byte,n,c);return len(b)+cap(b)}
 `,
 		"models_test.go": `package shop
 import "testing"
+func TestSizeA(t *testing.T){if Size(2,70)<=0{t.Fail()}}
+func TestSizeB(t *testing.T){if Size(3,70)<=0{t.Fail()}}
+func TestSizeC(t *testing.T){if Size(2,71)<=0{t.Fail()}}
 func TestDepthA(t *testing.T){if Depth(2)!=7{t.Fail()}}
 func TestDepthB(t *testing.T){if Depth(3)!=7{t.Fail()}}
 func TestDepthCopy(t *testing.T){if Depth(2)!=7{t.Fail()}}
@@ -83,8 +87,13 @@ func TestPointer(t *testing.T){
 			t.Errorf("unsupported case %+v", c)
 		}
 	}
-	if len(byName) != 16 {
+	if len(byName) != 19 {
 		t.Fatalf("got %d cases", len(byName))
+	}
+	for _, name := range []string{"TestSizeA", "TestSizeB", "TestSizeC"} {
+		if c := byName[name]; c.Class != "unique" {
+			t.Errorf("lost slice length or capacity: %+v", c)
+		}
 	}
 	for _, prefix := range []string{"TestDepth", "TestField", "TestBuilder", "TestBuffer"} {
 		a, b := byName[prefix+"A"], byName[prefix+"B"]
@@ -282,9 +291,13 @@ func TestBuiltinMutations(t *testing.T) {
 		"buf.go": `package shop
 func Check(p []byte)bool{return len(p)>0}
 func Count(m map[int]int)bool{return len(m)==1}
+func Write(n,offset int)int{b:=make([]int,2);_ = append(b[offset:offset],n);return b[0]+b[1]}
 `,
 		"buf_test.go": `package shop
 import "testing"
+func TestAppendA(t *testing.T){if Write(9,0)<=0{t.Fail()}}
+func TestAppendB(t *testing.T){if Write(10,0)<=0{t.Fail()}}
+func TestAppendC(t *testing.T){if Write(9,1)<=0{t.Fail()}}
 func TestCopyA(t *testing.T){p:=make([]byte,1);copy(p,"a");if !Check(p){t.Fail()}}
 func TestCopyB(t *testing.T){p:=make([]byte,1);copy(p,"b");if !Check(p){t.Fail()}}
 func TestClear(t *testing.T){p:=make([]byte,1);clear(p);if !Check(p){t.Fail()}}

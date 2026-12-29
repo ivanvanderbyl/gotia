@@ -15,11 +15,13 @@ func TestStatefulDependencies(t *testing.T) {
 		"model.go": `package shop
 import("io";"bytes";"encoding/gob";"encoding/json";"crypto/sha256";"hash";"fmt";"strings";"sync";"go/types")
 func digest(h hash.Hash) byte{return h.Sum(nil)[0]}
+func emitValue(emit func(string), value string){emit(value)}
 func Hash(value string) byte{
  h:=sha256.New()
  fmt.Fprintf(h,"start")
  emit:=func(n string){h.Write([]byte(n))}
- emit(value)
+ emit("header")
+ emitValue(emit,value)
  return digest(h)
 }
 func Copied(s string)byte{h:=sha256.New();io.Copy(h,bytes.NewBufferString(s));return h.Sum(nil)[0]}
@@ -59,6 +61,14 @@ func Captured(n int)int{
  op:=func(x int)int{return x+n}
  use:=func(v int)int{return op(v)}
  return use(1)
+}
+func Through(set func(int), n int){set(n)}
+func Forward(n int)int{
+ var x int
+ set:=func(v int){x=v}
+ set(1)
+ Through(set,n)
+ return x
 }
 func Reassigned(n int)int{
  op:=func(x int)int{return x}
@@ -111,6 +121,8 @@ func TestJoinedZero(t *testing.T){if Joined(-1)!=0{t.Fail()}}
 func TestUnjoined(t *testing.T){if Unjoined(2)<=0{t.Fail()}}
 func TestCapturedA(t *testing.T){if Captured(1)<=0{t.Fail()}}
 func TestCapturedB(t *testing.T){if Captured(2)<=0{t.Fail()}}
+func TestForwardA(t *testing.T){if Forward(3)<=0{t.Fail()}}
+func TestForwardB(t *testing.T){if Forward(4)<=0{t.Fail()}}
 func TestReassigned(t *testing.T){if Reassigned(2)<=0{t.Fail()}}
 func TestCallbackA(t *testing.T){if Callback(1)<=0{t.Fail()}}
 func TestCallbackB(t *testing.T){if Callback(2)<=0{t.Fail()}}
@@ -142,8 +154,11 @@ func TestReplace(t *testing.T){if Replace(1)<=0{t.Fail()}}
 			}
 		}
 	}
-	if len(byName) != 25 || len(r.Packages[0].Cover) > 0 {
+	if len(byName) != 27 || len(r.Packages[0].Cover) > 0 {
 		t.Fatalf("unexpected cases or cover: %d", len(byName))
+	}
+	if slices.Equal(byName["TestForwardA"].Assertions, byName["TestForwardB"].Assertions) {
+		t.Error("direct closure call masked the forwarded argument")
 	}
 	for name, source := range map[string]string{"Copied": "io.Copy write", "Hash": "crypto/sha256.New Write", "Snapshot": "Sum snapshot", "Encode": "Encode write", "Decode": "Decode write", "Lookup": "go/types.Universe (lookup)", "Joined": "joined channel", "Captured": "shop.Captured$1", "Callback": "shop.newHandler callback"} {
 		a, b := byName["Test"+name+"A"], byName["Test"+name+"B"]

@@ -747,6 +747,10 @@ reruns each leaf by its full name, including nested table rows and suite
 methods. It records the functions, arms, condition outcomes and comparison
 boundaries each case exercises in the package under test.
 
+If a leaf filter runs multiple tests, as it can for siblings named `a` and
+`a/b`, gotia reports the affected leaves as inconclusive and withholds
+the package's suggested cover.
+
 For checks such as `if got != want { t.Fatal(got) }`, gotia builds Go SSA
 (single static assignment form) for the test binary's workspace packages.
 It uses the call stack recorded at a reached assertion to bind helper
@@ -818,9 +822,11 @@ private string sets and IP networks built once from constants or private
 literal slices. The builder, its inputs and all consumers must pass the
 read-only checks.
 
-The analysis tracks changes made by `copy`, `delete` and `clear`. For a
-supported hash, `io.Copy` can contribute the contents of a fresh
-`strings.NewReader` or `bytes.NewBufferString` with no other consumers.
+The analysis tracks changes made by `copy`, `delete` and `clear`. It treats
+`append` as a possible write to the original backing array, even when the
+caller discards the result. For a supported hash, `io.Copy` can contribute
+the contents of a fresh `strings.NewReader` or `bytes.NewBufferString`
+with no other consumers.
 Successful Testify comparisons with a concrete `*testing.T` can inspect
 their data arguments without triggering an unknown write. This model
 excludes custom callbacks, suite receivers and destinations such as
@@ -828,9 +834,10 @@ the target of `ErrorAs`.
 
 For range tables, `table_values` holds bounded digests of observed fields,
 including method receivers and directly used range bindings (`$key` and
-`$value`). For inline subtests, gotia associates values computed before
-`t.Run` with the iterations whose callbacks ran. A name used only to label
-a subtest contributes no input evidence. If the assertion depends on a
+`$value`). Slice digests include capacity as well as contents. For inline
+subtests, gotia associates values computed before `t.Run` with the
+iterations whose callbacks ran. A name used only to label a subtest
+contributes no input evidence. If the assertion depends on a
 table read that was never observed, gotia reports incomplete data flow.
 Cases exceeding 8,192 table reads are excluded from reduction proposals.
 

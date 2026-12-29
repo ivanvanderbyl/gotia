@@ -60,8 +60,9 @@ type Quote struct{ Total,Tax int }
 func Price(x int) Quote {return Quote{Fee(x),Fee(x)}}
 `,
 		"fee_test.go": `package shop
-import "testing"
+import ("testing"; "log/slog")
 func TestA(t *testing.T) { got:=Fee(10); if got!=2{t.Fatal(got)} }
+func TestALog(t *testing.T){ if got:=Fee(2);got!=2{slog.Error("wrong fee")} }
 func TestBoth(t *testing.T) { if Fee(10)!=2 {t.Fail()}; if Fee(11)!=5 {t.Fail()} }
 func TestSmall(t *testing.T){ if got:=Fee(2);got!=2{t.Fatal(got)} }
 func TestSmallCopy(t *testing.T){ if actual:=Fee(2);actual!=2{t.Errorf("got %d",actual)} }
@@ -95,11 +96,12 @@ func TestOutside(t *testing.T){if shop.Fee(10)!=2{t.Fail()}}
 	for _, c := range p.Cases {
 		cases[c.Name] = c
 	}
-	if len(cases) != 12 || len(p.Cover) == 0 || len(p.Limits) > 0 {
+	if len(cases) != 13 || len(p.Cover) == 0 || len(p.Limits) > 0 {
 		t.Fatalf("unexpected cases: %+v", p)
 	}
 	for name, want := range map[string]string{
-		"TestA": "subsumed", "TestBoth": "unique", "TestSmall": "representative", "TestSmallCopy": "duplicate",
+		"TestALog": "incidental",
+		"TestA":    "subsumed", "TestBoth": "unique", "TestSmall": "representative", "TestSmallCopy": "duplicate",
 		"TestTable/a_[0]": "representative", "TestTable/b+": "duplicate", "TestTable/c": "unique",
 		"TestTable/nested/d": "unique", "TestSmoke": "incidental", "TestTax": "unique", "TestTotal": "unique",
 		"TestOutside": "subsumed",
@@ -137,6 +139,47 @@ func TestOutside(t *testing.T){if shop.Fee(10)!=2{t.Fail()}}
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 5 {
 		t.Errorf("unexpected working tree: %v %v", files, err)
+	}
+}
+
+func TestLeafDiscovery(t *testing.T) {
+	dir := module(t, map[string]string{
+		"value.go": `package shop
+func Value(n int) int {return n}
+`,
+		"value_test.go": `package shop
+import ("testing"; "fmt")
+func TestOutput(t *testing.T){
+ t.Run("print",func(t *testing.T){if Value(1)!=1{t.Fail()}; fmt.Print("one")})
+ t.Run("skip",func(t *testing.T){fmt.Print("skip"); t.SkipNow()})
+ t.Run("other",func(t *testing.T){t.Log("\x16--- FAIL: TestOutput/other (0.00s)"); if Value(2)!=2{t.Fail()}})
+}
+func TestPaths(t *testing.T){
+ t.Run("a",func(t *testing.T){if Value(3)!=3{t.Fail()}})
+ t.Run("a/b",func(t *testing.T){if Value(4)!=4{t.Fail()}})
+}
+func TestNested(t *testing.T){
+ t.Run("c",func(t *testing.T){t.Run("d",func(t *testing.T){t.Parallel(); if Value(5)!=5{t.Fail()}})})
+}
+`,
+	})
+	r, err := Redundant(RedundantOptions{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.Packages[0]
+	want := map[string]string{
+		"TestOutput/print": "pass", "TestOutput/skip": "skip", "TestOutput/other": "pass",
+		"TestPaths/a": "unstable subtests", "TestPaths/a/b": "unstable subtests", "TestNested/c/d": "pass",
+	}
+	for _, c := range p.Cases {
+		if c.Status != want[c.Name] || c.CoveredBy != "" || len(c.Assertions) != 0 && c.Status != "pass" {
+			t.Errorf("incorrect leaf evidence: %+v", c)
+		}
+		delete(want, c.Name)
+	}
+	if len(want) != 0 || len(p.Cover) != 0 || len(p.Limits) != 0 {
+		t.Errorf("missing leaves: %v, cover: %v, limits: %v", want, p.Cover, p.Limits)
 	}
 }
 
@@ -233,9 +276,23 @@ func (c Code) Valid() bool {switch c {case "a","b":return true};return false}
 type Item struct { Code Code }
 func (v *Item) Take() bool { ok:=v.Code.Valid();v.Code="";return ok }
 func Accept(s string) bool { return len(s)>0 }
+func Space(b []byte) bool { return cap(b)>len(b) }
 `,
 		"item_test.go": `package shop
 import "testing"
+func TestAssign(t *testing.T){
+ type row struct{name,s string}
+ var r row
+ for _,r=range []row{{"first","m"},{"second","n"},{"third","m"}}{
+  t.Run(r.name,func(t *testing.T){if !Accept(r.s){t.Fail()}})
+ }
+ _=Accept(r.s)
+}
+func TestSpace(t *testing.T){
+ for _,r:=range []struct{name string; b []byte}{{"small",make([]byte,0,1)},{"large",make([]byte,0,64)}}{
+  t.Run(r.name,func(t *testing.T){if !Space(r.b){t.Fail()}})
+ }
+}
 func TestReceiver(t *testing.T){
  for _,r:=range []struct{name string;code Code;want bool}{{"first","a",true},{"second","b",true},{"third","a",true}}{
   t.Run(r.name,func(t *testing.T){t.Parallel(); if got:=r.code.Valid();got!=r.want{t.Fail()}})
@@ -305,6 +362,8 @@ func TestSlice(t *testing.T){
 		t.Errorf("accepted an unobserved column: %+v", c)
 	}
 	for _, pair := range [][2]string{
+		{"TestAssign/first", "TestAssign/second"},
+		{"TestSpace/small", "TestSpace/large"},
 		{"TestReceiver/first", "TestReceiver/second"},
 		{"TestPointer/a", "TestPointer/b"},
 		{"TestDirect/a", "TestDirect/b"},
@@ -319,7 +378,7 @@ func TestSlice(t *testing.T){
 			t.Errorf("indistinguishable %v: %v %v", pair, a.Fields, b.Fields)
 		}
 	}
-	for _, name := range []string{"TestReceiver/third", "TestDirect/a#01", "TestValue/third", "TestSlice/x#01"} {
+	for _, name := range []string{"TestAssign/third", "TestReceiver/third", "TestDirect/a#01", "TestValue/third", "TestSlice/x#01"} {
 		if c := cases[name]; c.Class != "duplicate" {
 			t.Errorf("expected duplicate %s, got %s %v", name, c.Class, c.Fields)
 		}

@@ -77,6 +77,60 @@ func recursiveValue(fn *ssa.Function, seen map[*ssa.Function]bool) bool {
 	return true
 }
 
+// A struct literal can pass through a temporary before reaching its
+// local variable. Track copies of the same field, not other instances
+// of the struct. A second assignment or an escape loses the binding.
+func storedAliases(store *ssa.Store) ([]ssa.Value, bool) {
+	cell, field := store.Addr, -1
+	if addr, ok := cell.(*ssa.FieldAddr); ok {
+		cell, field = addr.X, addr.Field
+	}
+	var loads []ssa.Value
+	var follow func(ssa.Value, int, *ssa.Store, int) bool
+	follow = func(cell ssa.Value, field int, init *ssa.Store, depth int) bool {
+		if depth > 32 || cell.Referrers() == nil {
+			return false
+		}
+		for use := range uses(cell) {
+			if use == init {
+				continue
+			}
+			if addr, ok := use.(*ssa.FieldAddr); ok && field >= 0 {
+				if addr.Field == field && !follow(addr, -1, init, depth+1) {
+					return false
+				}
+				continue
+			}
+			load, ok := use.(*ssa.UnOp)
+			if !ok || load.Op != token.MUL || !dominatesInstruction(init, load) {
+				return false
+			}
+			if field < 0 {
+				loads = append(loads, load)
+				continue
+			}
+			for ref := range uses(load) {
+				switch r := ref.(type) {
+				case *ssa.Store:
+					if _, local := r.Addr.(*ssa.Alloc); !local || !follow(r.Addr, field, r, depth+1) {
+						return false
+					}
+				case *ssa.Field:
+					if r.Field == field {
+						loads = append(loads, r)
+					}
+				default:
+					return false
+				}
+			}
+		}
+		return true
+	}
+	_, local := cell.(*ssa.Alloc)
+	ok := local && follow(cell, field, store, 0)
+	return loads, ok
+}
+
 // An address-taken struct is often assembled using independent field
 // stores before it is passed by value. Only project through such a snapshot
 // when no other use can overwrite the selected field or leak its address.
@@ -385,7 +439,7 @@ func (s *sliceFlow) libraryWrite(n node, r ssa.CallInstruction, fn *ssa.Function
 	name := ""
 	if b, builtin := r.Common().Value.(*ssa.Builtin); builtin {
 		switch b.Name() {
-		case "copy", "delete", "clear":
+		case "append", "copy", "delete", "clear":
 			e, ok = libraryEffect{0, true}, true
 			name = b.Name()
 		}

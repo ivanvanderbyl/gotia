@@ -18,6 +18,8 @@ type Quote struct{Total,Tax int}
 func Price(n int)Quote{return Quote{model.Compute(n),model.Compute(n)}}
 func Pair(n int)(int,int){return n,n}
 func Copy(p *int,n int){*p=n}
+func Alias(p *int)*int{return p}
+type Holder struct{P *int}
 type Source interface{Amount()int}
 func(q Quote)Amount()int{return q.Total}
 func Read(s Source)int{return s.Amount()}
@@ -44,6 +46,10 @@ func TestLeft(t *testing.T){a,_:=Pair(2);verify(t,a)}
 func TestRight(t *testing.T){_,b:=Pair(2);verify(t,b)}
 func TestAlias(t *testing.T){var x int;p:=&x;Copy(p,Price(2).Total);verify(t,x)}
 func TestAliasTax(t *testing.T){var x int;Copy(&x,Price(2).Tax);verify(t,x)}
+func TestReturn(t *testing.T){var x int;*Alias(&x)=Price(2).Total;verify(t,x)}
+func TestReturnTax(t *testing.T){var x int;*Alias(&x)=Price(2).Tax;verify(t,x)}
+func TestStored(t *testing.T){var x int;h:=Holder{&x};*h.P=Price(2).Total;verify(t,x)}
+func TestStoredTax(t *testing.T){var x int;h:=Holder{&x};*h.P=Price(2).Tax;verify(t,x)}
 func TestMethod(t *testing.T){verify(t,Read(Price(2)))}
 func TestCallback(t *testing.T){verify(t,Apply(get,2))}
 func TestRecursive(t *testing.T){verify(t,Recur(3))}
@@ -94,7 +100,7 @@ func Compute(n int)int{if n>3{return n};return 2}`,
 			t.Errorf("lost transitive flow %+v", c)
 		}
 	}
-	if len(cases) != 19 {
+	if len(cases) != 23 {
 		t.Errorf("got %d cases", len(cases))
 	}
 	for _, pair := range [][2]string{{"TestA", "TestC"}, {"TestA", "TestD"}, {"TestA", "TestE"}, {"TestA", "TestDirect"}, {"TestTable/a", "TestTable/c"}} {
@@ -103,7 +109,10 @@ func Compute(n int)int{if n>3{return n};return 2}`,
 			t.Errorf("want equivalent: %+v vs %+v", a, b)
 		}
 	}
-	for _, pair := range [][2]string{{"TestA", "TestB"}, {"TestA", "TestF"}, {"TestLeft", "TestRight"}, {"TestAlias", "TestAliasTax"}, {"TestTable/a", "TestTable/b"}, {"TestBranch", "TestA"}} {
+	for _, pair := range [][2]string{
+		{"TestA", "TestB"}, {"TestA", "TestF"}, {"TestLeft", "TestRight"}, {"TestAlias", "TestAliasTax"},
+		{"TestReturn", "TestReturnTax"}, {"TestStored", "TestStoredTax"}, {"TestTable/a", "TestTable/b"}, {"TestBranch", "TestA"},
+	} {
 		a, b := cases[pair[0]], cases[pair[1]]
 		if reflect.DeepEqual(a.Assertions, b.Assertions) && reflect.DeepEqual(a.Fields, b.Fields) {
 			t.Errorf("want distinct: %+v vs %+v", a, b)

@@ -170,12 +170,6 @@ func (a *flowIndex) index(fn *ssa.Function) {
 			switch i := ins.(type) {
 			case *ssa.DebugRef:
 				a.refs[i.Expr] = i.X
-				if s, ok := i.Expr.(*ast.SelectorExpr); ok && !a.methods[s] {
-					if id, ok := s.X.(*ast.Ident); ok && rangeVariable(id) {
-						// A row shortcut is valid only after installing a value probe.
-						a.rows[i.X] = rowInput{s.Sel.Name, -1}
-					}
-				}
 			case ssa.CallInstruction:
 				pos := a.prog.Fset.Position(i.Common().Pos())
 				k := fmt.Sprintf("%s:%d", filepath.Base(pos.Filename), pos.Line)
@@ -501,7 +495,9 @@ func (s *sliceFlow) visit(n node) string {
 			s.issues["channel receive"] = true
 		}
 		return digest(v.Op.String(), sub(v.X))
-	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice:
+	case *ssa.MakeSlice:
+		return digest("make slice", sub(v.Len), sub(v.Cap), s.memory(n, nil))
+	case *ssa.Alloc, *ssa.MakeMap:
 		return s.memory(n, nil)
 	case *ssa.Phi:
 		args := []string{"phi"}
@@ -671,43 +667,54 @@ func (s *sliceFlow) invocations(cl *ssa.MakeClosure, env *frame) []*frame {
 		s.closures = make(map[node][]*frame)
 	}
 	s.closures[k] = nil
-	frames := s.closureFrames(cl, env, k, 0)
+	var unresolved bool
+	frames := s.closureFrames(cl, env, k, 0, &unresolved)
+	// With no known invocations, memory walks the closure with unbound
+	// parameters. A partial set would silently bypass that fallback.
+	if unresolved && len(frames) > 0 {
+		s.issues["unresolved callback in "+env.fn.String()] = true
+	}
 	s.closures[k] = frames
 	return frames
 }
 
 // Closures can call another closure captured from an outer scope.
 // Keep the call argument frame separate from the captured environment.
-func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth int) []*frame {
+func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth int, unresolved *bool) []*frame {
 	if depth > 32 || s.steps > flowBudget {
 		s.issues["closure budget exceeded"] = true
 		return nil
 	}
 	s.steps++
 	var frames []*frame
+	forward := func(arg ssa.Value, f *frame) {
+		frames = append(frames, s.closureFrames(arg, f, target, depth+1, unresolved)...)
+	}
 	for use := range uses(v) {
 		switch u := use.(type) {
-		case *ssa.MakeInterface:
-			frames = append(frames, s.closureFrames(u, env, target, depth+1)...)
-		case *ssa.ChangeType:
-			frames = append(frames, s.closureFrames(u, env, target, depth+1)...)
+		case *ssa.MakeInterface, *ssa.ChangeType:
+			forward(u.(ssa.Value), env)
 		case *ssa.Store:
 			if _, ok := u.Addr.(*ssa.Alloc); ok && u.Val == v {
-				frames = append(frames, s.closureFrames(u.Addr, env, target, depth+1)...)
+				forward(u.Addr, env)
 			} else if u.Val == v {
-				frames = append(frames, typeCheckCallbacks(u, env, target)...)
+				calls := typeCheckCallbacks(u, env, target)
+				if len(calls) == 0 {
+					*unresolved = true
+				}
+				frames = append(frames, calls...)
 			}
 		case *ssa.UnOp:
 			if u.Op == token.MUL {
-				frames = append(frames, s.closureFrames(u, env, target, depth+1)...)
+				forward(u, env)
 			}
 		case *ssa.MakeClosure:
 			for i, b := range u.Bindings {
 				if b != v {
 					continue
 				}
-				for _, outer := range s.closureFrames(u, env, node{u, env}, depth+1) {
-					frames = append(frames, s.closureFrames(outer.fn.FreeVars[i], outer, target, depth+1)...)
+				for _, outer := range s.closureFrames(u, env, node{u, env}, depth+1, unresolved) {
+					forward(outer.fn.FreeVars[i], outer)
 				}
 			}
 		case ssa.CallInstruction:
@@ -739,10 +746,30 @@ func (s *sliceFlow) closureFrames(v ssa.Value, env *frame, target node, depth in
 					cf.args = nil
 					cf.captured, cf.bindings = target.f, cl.Bindings
 					frames = append(frames, cf)
-				} else if call, ok := u.(*ssa.Call); ok && len(fn.Params) > 0 {
-					frames = append(frames, s.storedCallback(call, v, env, target)...)
+					continue
+				}
+				if call, ok := u.(*ssa.Call); ok {
+					if stored := s.storedCallback(call, v, env, target); len(stored) > 0 {
+						frames = append(frames, stored...)
+						continue
+					}
+				}
+				// A direct invocation does not account for other calls made
+				// through a parameter. Bind each forwarding call separately.
+				callee := u.Common().StaticCallee()
+				if callee == nil || len(callee.Blocks) == 0 || env.ancestor(callee) != nil {
+					*unresolved = true
+					continue
+				}
+				f := s.enter(callee, u, env)
+				for i, arg := range f.args {
+					if arg == v && i < len(callee.Params) {
+						forward(callee.Params[i], f)
+					}
 				}
 			}
+		default:
+			*unresolved = true
 		}
 	}
 	return frames
@@ -776,6 +803,31 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 			case *ssa.Store:
 				if r.Addr == n.v {
 					parts = append(parts, digest(path, sub(r.Val), s.guards(r.Block(), n.f)))
+				} else if _, ptr := n.v.Type().Underlying().(*types.Pointer); ptr {
+					loads, ok := storedAliases(r)
+					if !ok && read != nil {
+						s.issues["unresolved stored pointer in "+r.Parent().String()] = true
+					}
+					for _, load := range loads {
+						next(load, "")
+					}
+				}
+			case *ssa.Return:
+				// Only a return from a callee can carry the allocation back
+				// to a write in the caller before the original read.
+				call, ok := n.f.site.(*ssa.Call)
+				if !ok || n.f == root.f {
+					continue
+				}
+				suffix := s.guards(r.Block(), n.f)
+				if len(r.Results) == 1 {
+					walk(node{call, n.f.parent}, path+suffix, depth+1)
+				} else {
+					for use := range uses(call) {
+						if x, ok := use.(*ssa.Extract); ok && r.Results[x.Index] == n.v {
+							walk(node{x, n.f.parent}, path+suffix, depth+1)
+						}
+					}
 				}
 			case *ssa.MapUpdate:
 				if r.Map == n.v {
@@ -795,7 +847,7 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 					fn := r.Fn.(*ssa.Function)
 					contexts := s.invocations(r, n.f)
 					for _, cf := range contexts {
-						if cf.stored {
+						if cf.stored || cf.parent != cf.captured {
 							for current := cf; current != nil && current != cf.captured; current = current.parent {
 								if current.site != nil {
 									parts = append(parts, s.guards(current.site.Block(), current.parent))
@@ -812,7 +864,9 @@ func (s *sliceFlow) memory(root node, read ssa.Instruction) string {
 						walk(node{fn.FreeVars[i], cf}, path, depth+1)
 					}
 				}
-			case *ssa.ChangeType, *ssa.Convert, *ssa.Slice, *ssa.Phi, *ssa.MakeInterface, *ssa.ChangeInterface:
+			case *ssa.Slice:
+				next(r, digest(sub(r.Low), sub(r.High), sub(r.Max)))
+			case *ssa.ChangeType, *ssa.Convert, *ssa.Phi, *ssa.MakeInterface, *ssa.ChangeInterface:
 				next(r.(ssa.Value), "")
 			case ssa.CallInstruction:
 				c := r.Common()

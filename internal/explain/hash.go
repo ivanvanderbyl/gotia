@@ -80,13 +80,24 @@ func (s *sliceFlow) hashSnapshot(read *ssa.Call, f *frame, slot int) (string, bo
 						continue
 					}
 					for _, cf := range frames {
-						if cf.site == nil {
+						// Compare the forwarding call with the snapshot in the
+						// enclosing function, not the callback's site in a helper.
+						callPath := path
+						outer := cf
+						for ; outer != nil && outer.parent != n.f; outer = outer.parent {
+							if outer.site == nil {
+								return false
+							}
+							callPath = digest(callPath, instructionOrder(outer.site), s.guards(outer.site.Block(), outer.parent))
+						}
+						if outer == nil || outer.site == nil {
 							return false
 						}
-						if !before(cf.site) {
+						if !before(outer.site) {
 							continue
 						}
-						if !walk(node{cf.fn.FreeVars[i], cf}, digest(path, instructionOrder(cf.site), s.guards(cf.site.Block(), cf.parent)), depth+1) {
+						callPath = digest(callPath, instructionOrder(outer.site), s.guards(outer.site.Block(), outer.parent))
+						if !walk(node{cf.fn.FreeVars[i], cf}, callPath, depth+1) {
 							return false
 						}
 					}
