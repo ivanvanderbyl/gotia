@@ -43,6 +43,12 @@ the error instead. Remove credentials and private code from attachments.
   [README](README.md) examples and command list in sync.
 - Do not include credentials, private data, or confidential material.
 
+CI tests the examples even on documentation-only changes. To run the same
+check on Linux, use `python3 scripts/test-docs.py` with Go, Git, Bash and
+`jq` on `PATH`. The script runs commands from the Markdown in temporary
+repositories and lints the workflow examples. When you add a code block,
+update [the documentation tests](scripts/test-docs.py) to check its result.
+
 CI checks the formatting, runs `go vet`, and runs the tests that gotia
 selects for the pull request with the race detector. It also runs the GitHub
 Action of this repository on the pull request. If you add a file that is not
