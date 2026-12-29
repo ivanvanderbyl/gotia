@@ -12,9 +12,17 @@ summary that gotia printed to standard error. A minimal repository that
 reproduces the problem helps most.
 
 If gotia left out a test that a change affects, say which test and which
-change. `gotia plan --json FILE` writes the reason for every selection, and
-the output of `gotia audit` or `gotia verify` shows the gap. Remove
-credentials and private code from anything you attach.
+change. Save the plan with the same base, package patterns and build tags
+as the failing run. For example, for a branch targeting `origin/main`:
+
+```bash
+out=$(mktemp -d)
+gotia plan --base origin/main --strict --json "$out/plan.json"
+```
+
+If planning succeeds, include the plan and any relevant
+[`audit` or `verify` output](docs/diagnostics.md). If it fails, include
+the error instead. Remove credentials and private code from attachments.
 
 ## Pull requests
 

@@ -47,8 +47,9 @@ on one line. Stop the job if planning exits nonzero.
 
 ## Choose the number of shards
 
-In a workflow, `gotia plan --github-output "$GITHUB_OUTPUT"` also writes the
-plan as step outputs, so that later jobs need no script to read it:
+In a GitHub Actions workflow, add `--github-output "$GITHUB_OUTPUT"` to
+`gotia plan` to write step outputs. Later jobs can read the shard count
+and matrix without parsing the plan:
 
 ```bash
 gotia plan --base origin/main --json "$RUNNER_TEMP/plan.json" \
@@ -82,7 +83,7 @@ With `shards` above 0, the `matrix` output is a job matrix for
 ```json
 {"include": [
   {"shard": 0, "args": "example.com/shop/boot\n-run=^(TestFee|TestTotal)$ example.com/shop/fee"},
-  {"shard": 1, "args": "-run=^(TestRefund)$ example.com/shop/checkout"}
+  {"shard": 1, "args": "-run=^TestCheckoutSuite$/^(TestRefund)$ example.com/shop/checkout"}
 ]}
 ```
 
@@ -145,10 +146,15 @@ jobs:
 ## Shard by timings on Depot CI
 
 In [Depot CI](https://depot.dev/docs/ci/how-to-guides/split-tests), save
-this workflow under `.depot/workflows/`. The planning job uploads the plan
-and candidates together. Every shard calls `depot tests split` with the same
-file and total, then reports a JUnit file from `gotestsum`. Depot uses the
-package import paths in the JUnit `classname` field to match timings.
+this workflow under `.depot/workflows/`. Depot CI authenticates the job
+automatically. The `depot tests split` and `depot tests report` commands
+won’t work in a local shell. To try sharding locally, use the
+[two-way split](#try-a-two-way-split-locally).
+
+The planning job uploads the plan and candidates together. Every shard
+calls `depot tests split` with the same file and total, then reports a JUnit
+file from `gotestsum`. Depot uses the package import paths in the JUnit
+`classname` field to match timings.
 
 ```yaml
 name: Go tests by timing

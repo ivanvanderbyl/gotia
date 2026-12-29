@@ -139,7 +139,10 @@ job, including planning, before deciding whether selection saves time.
 ## Plan only what changed since the last passing run
 
 If CI already passed on an earlier push to the pull request, set
-`LAST_PASSING_COMMIT` to the SHA of the checkout it tested:
+`LAST_PASSING_COMMIT` to the SHA of the checkout it tested. If you don’t
+have that commit locally, run `git fetch origin "$LAST_PASSING_COMMIT"`
+first. Fetching an ancestor of `HEAD` with `--depth=1` can hide the merge
+base with `origin/main`.
 
 ```bash
 gotia plan --base origin/main --since "$LAST_PASSING_COMMIT"
@@ -157,18 +160,20 @@ that passed all the tests gotia selected counts. A failed, cancelled or
 plan-only run does not. On GitHub, the default `pull_request` checkout
 tests the merge commit (`GITHUB_SHA`), which can differ from the branch tip.
 
-Fetch the tested commit if needed with
-`git fetch --depth=1 origin "$LAST_PASSING_COMMIT"`. If that comparison
-fails, gotia keeps the whole branch plan and records the reason in
-`since.skipped`. `--since` requires `--base` and doesn’t work in directory
-mode. The [GitHub Action](github-actions.md#reuse-a-passing-run) can find
-the revision for you.
+If the `--since` comparison fails, gotia keeps the whole branch plan and
+records the reason in `since.skipped`. `--since` requires `--base` and
+doesn’t work in directory mode. The
+[GitHub Action](github-actions.md#reuse-a-passing-run) can find the
+revision for you.
 
 ## Report a plan
 
 `gotia report` renders the [saved JSON plan](#read-a-plan) as Markdown.
-It does not reanalyse the checkout or run any tests. In GitHub Actions,
-append it to a job summary:
+It does not reanalyse the checkout or run any tests. The examples use
+`$out` from the step that saved `plan.json`. In GitHub Actions, run these
+commands in that same step or set `out` to the directory containing the plan.
+
+To append the report to the job summary:
 
 ```bash
 gotia report --plan "$out/plan.json" >> "$GITHUB_STEP_SUMMARY"
