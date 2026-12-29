@@ -30,8 +30,9 @@ credentials and private code from anything you attach.
 - Run `go vet ./...` and `go test ./...` before submitting. The tests build
   and run a fixture module, which takes a few minutes. `go test -short ./...`
   skips the slowest of them. Say which checks you could not run.
-- Update [README.md](README.md) when a command, a flag, or an input or
-  output of the action changes.
+- Update the relevant [guide](docs/README.md#use-gotia-in-your-repository)
+  when a command, flag or action input or output changes. Keep the
+  [README](README.md) examples and command list in sync.
 - Do not include credentials, private data, or confidential material.
 
 CI checks the formatting, runs `go vet`, and runs the tests that gotia
