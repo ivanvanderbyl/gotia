@@ -12,9 +12,17 @@ summary that gotia printed to standard error. A minimal repository that
 reproduces the problem helps most.
 
 If gotia left out a test that a change affects, say which test and which
-change. `gotia plan --json FILE` writes the reason for every selection, and
-the output of `gotia audit` or `gotia verify` shows the gap. Remove
-credentials and private code from anything you attach.
+change. Save the plan with the same base, package patterns and build tags
+as the failing run. For example, for a branch targeting `origin/main`:
+
+```bash
+out=$(mktemp -d)
+gotia plan --base origin/main --strict --json "$out/plan.json"
+```
+
+If planning succeeds, include the plan and any relevant
+[`audit` or `verify` output](docs/diagnostics.md). If it fails, include
+the error instead. Remove credentials and private code from attachments.
 
 ## Pull requests
 
@@ -30,9 +38,16 @@ credentials and private code from anything you attach.
 - Run `go vet ./...` and `go test ./...` before submitting. The tests build
   and run a fixture module, which takes a few minutes. `go test -short ./...`
   skips the slowest of them. Say which checks you could not run.
-- Update [README.md](README.md) when a command, a flag, or an input or
-  output of the action changes.
+- Update the relevant [guide](docs/README.md#use-gotia-in-your-repository)
+  when a command, flag or action input or output changes. Keep the
+  [README](README.md) examples and command list in sync.
 - Do not include credentials, private data, or confidential material.
+
+CI tests the examples even on documentation-only changes. To run the same
+check on Linux, use `python3 scripts/test-docs.py` with Go, Git, Bash and
+`jq` on `PATH`. The script runs commands from the Markdown in temporary
+repositories and lints the workflow examples. When you add a code block,
+update [the documentation tests](scripts/test-docs.py) to check its result.
 
 CI checks the formatting, runs `go vet`, and runs the tests that gotia
 selects for the pull request with the race detector. It also runs the GitHub
